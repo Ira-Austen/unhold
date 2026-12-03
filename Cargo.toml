@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/cli",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+unhold-core = { path = "crates/core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+trash = "5"
+libc = "0.2"
+zbus = { version = "5", features = ["blocking-api"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+slint = { version = "1", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "unstable-winit-030"] }
+slint-build = "1"
+winresource = "0.1"
+windows = "0.62"
+
+[profile.dev]
+# 仅保留 panic 行号堆栈，大幅降低开发期 target/ 磁盘占用与链接内存
+debug = "line-tables-only"
+incremental = true
+
+# 第三方依赖关闭调试符号并开启优化，仅需编译一次
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

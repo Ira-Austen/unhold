@@ -1,0 +1,55 @@
+// 全局主题与中文字体策略（复用系统自带字体，不打包字体文件以保持二进制极简）
+export global Theme {
+    in-out property <bool> dark-mode: false;
+
+    out property <color> bg: dark-mode ? #12151c : #f4f6f9;
+    out property <color> surface: dark-mode ? #1b202b : #ffffff;
+    out property <color> surface-alt: dark-mode ? #232a38 : #eef2f6;
+    out property <color> border: dark-mode ? #2e3748 : #dce2ea;
+
+    out property <color> text-primary: dark-mode ? #f0f4f8 : #17202e;
+    out property <color> text-secondary: dark-mode ? #98a4b8 : #5a677a;
+    out property <color> text-muted: dark-mode ? #6e7b91 : #8592a6;
+
+    out property <color> accent: #2563eb;
+    out property <color> accent-hover: #1d4ed8;
+    out property <color> accent-soft: dark-mode ? #1e325c : #e8f0fe;
+
+    // 风险等级语义色：绿(安全) / 黄(谨慎) / 红(活跃写入高危)
+    out property <color> safe-fg: dark-mode ? #34d399 : #047857;
+    out property <color> safe-bg: dark-mode ? #0f2e24 : #e6f7f0;
+
+    out property <color> caution-fg: dark-mode ? #fbbf24 : #b45309;
+    out property <color> caution-bg: dark-mode ? #33250c : #fef5e0;
+
+    out property <color> danger-fg: dark-mode ? #f87171 : #b91c1c;
+    out property <color> danger-bg: dark-mode ? #3b1518 : #fdeaea;
+    out property <color> danger-solid: #dc2626;
+}
+
+export struct DeviceItem {
+    id: string,
+    display-name: string,
+    kind-label: string,
+    mount-summary: string,
+    space-summary: string,
+    usage-ratio: float,
+    write-rate-text: string,
+    is-writing: bool,
+    busy: bool,
+}
+
+export struct LockRow {
+    pid: int,
+    ppid-text: string,
+    depth: int,
+    name: string,
+    access-label: string,
+    risk-level: int,          // 0 = Safe, 1 = Caution, 2 = ActiveWrite
+    risk-label: string,
+    write-rate-text: string,
+    sample-path: string,
+    is-explorer: bool,
+    is-critical: bool,
+    has-handles: bool,
+}

@@ -1,0 +1,439 @@
+import { LineEdit, ScrollView, Switch } from "std-widgets.slint";
+import { Theme, DeviceItem, LockRow } from "theme.slint";
+import { ActionButton, DeviceCard } from "components/device_card.slint";
+import { LockTable } from "components/lock_table.slint";
+import { DangerDialog } from "components/danger_dialog.slint";
+
+export { Theme, DeviceItem, LockRow }
+
+export component AppWindow inherits Window {
+    title: "unhold（松手）— 外置存储安全弹出与文件解锁";
+    preferred-width: 680px;
+    preferred-height: 460px;
+    min-width: 620px;
+    min-height: 420px;
+    background: Theme.bg;
+
+    // 视图状态
+    in-out property <int> active-tab: 0; // 0 = 外置设备, 1 = 文件解锁, 2 = 设置
+    in-out property <string> status-banner: "就绪 · 后台热插拔监听已启用（零轮询）";
+    in-out property <bool> status-is-error: false;
+    in-out property <bool> show-wow64-warning: false;
+
+    // 外置设备数据
+    in-out property <[DeviceItem]> devices;
+    in-out property <string> selected-device-id: "";
+    in-out property <bool> show-device-locks: false;
+    in-out property <[LockRow]> device-lock-rows;
+    in-out property <string> device-lock-summary: "";
+    in-out property <int> device-inaccessible-count: 0;
+
+    // 文件解锁数据
+    in-out property <string> target-file-path: "";
+    in-out property <bool> file-dragging-over: false;
+    in-out property <[LockRow]> file-lock-rows;
+    in-out property <string> file-lock-summary: "将无法删除的文件或文件夹拖入此处，或粘贴路径后点击扫描";
+    in-out property <int> file-inaccessible-count: 0;
+
+    // 高危拦截 / 强杀 / 永久删除确认弹窗
+    in-out property <bool> dialog-visible: false;
+    in-out property <int> dialog-mode: 0; // 0 = 活跃写入拦截, 1 = 强杀进程确认, 2 = 永久删除确认
+    in-out property <string> dialog-title: "";
+    in-out property <string> dialog-detail: "";
+    in-out property <int> dialog-pending-pid: 0;
+    in-out property <string> dialog-pending-path: "";
+
+    // 设置项
+    in-out property <int> probe-ms: 500;
+    in-out property <bool> auto-refresh: true;
+
+    // 回调接口（由 Rust controller.rs 绑定）
+    callback refresh-devices();
+    callback inspect-device(string);
+    callback eject-device(string, bool);
+    callback scan-file-path(string);
+    callback delete-target-path(string, bool);
+    callback release-window(int);
+    callback release-graceful(int);
+    callback release-handle(int);
+    callback release-force-kill(int);
+    callback request-deep-scan(bool); // true = device, false = file
+    callback tab-changed(int);
+    callback device-locks-closed();
+    callback auto-refresh-changed(bool);
+    callback dark-mode-changed(bool);
+    callback probe-ms-changed(int);
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        // 顶部导航栏
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "unhold";
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 800;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "松手";
+                    color: Theme.accent;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 分段页签
+            Rectangle {
+                height: 32px;
+                border-radius: 8px;
+                background: Theme.surface-alt;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                HorizontalLayout {
+                    padding: 3px;
+                    spacing: 2px;
+
+                    for tab[idx] in ["外置设备", "文件解锁", "设置"] : Rectangle {
+                        width: 78px;
+                        border-radius: 6px;
+                        background: active-tab == idx ? Theme.surface : transparent;
+                        Text {
+                            text: tab;
+                            font-size: 12px;
+                            font-weight: active-tab == idx ? 700 : 500;
+                            color: active-tab == idx ? Theme.accent : Theme.text-secondary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.active-tab = idx;
+                                root.tab-changed(idx);
+                            }
+                        }
+                    }
+                }
+            }
+
+            ActionButton {
+                label: "刷新设备";
+                clicked => { root.refresh-devices(); }
+            }
+        }
+
+        if show-wow64-warning : Rectangle {
+            height: 28px;
+            border-radius: 6px;
+            background: Theme.caution-bg;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                Text {
+                    text: "提示：当前在 64 位 Windows 上运行 32 位版本，建议换用 x64 版以完整探测 64 位进程工作目录。";
+                    color: Theme.caution-fg;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // -------------------- Tab 0: 外置设备 --------------------
+        if active-tab == 0 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+
+            if devices.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                border-radius: 10px;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    Text {
+                        text: "当前未检测到 U 盘、移动硬盘或光驱";
+                        color: Theme.text-primary;
+                        font-size: 14px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "插入外置存储设备后将通过系统热插拔事件自动出现，无需轮询。";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+
+            if devices.length > 0 : ScrollView {
+                vertical-stretch: show-device-locks ? 1 : 2;
+                VerticalLayout {
+                    spacing: 8px;
+                    for dev in devices : DeviceCard {
+                        device: dev;
+                        selected: dev.id == root.selected-device-id;
+                        inspect-clicked(id) => { root.inspect-device(id); }
+                        eject-clicked(id) => { root.eject-device(id, false); }
+                    }
+                }
+            }
+
+            if show-device-locks : VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "设备占用进程树 (" + root.selected-device-id + ")";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        ActionButton {
+                            label: "温和释放低风险并重试弹出";
+                            primary: true;
+                            clicked => { root.eject-device(root.selected-device-id, true); }
+                        }
+                        ActionButton {
+                            label: "收起";
+                            clicked => {
+                                root.show-device-locks = false;
+                                root.device-locks-closed();
+                            }
+                        }
+                    }
+                }
+
+                LockTable {
+                    vertical-stretch: 1;
+                    rows: root.device-lock-rows;
+                    summary-text: root.device-lock-summary;
+                    inaccessible-count: root.device-inaccessible-count;
+                    release-window(pid) => { root.release-window(pid); }
+                    release-graceful(pid) => { root.release-graceful(pid); }
+                    release-handle(pid) => { root.release-handle(pid); }
+                    release-kill-request(pid, name, risk) => {
+                        root.dialog-mode = 1;
+                        root.dialog-pending-pid = pid;
+                        root.dialog-title = "确认强制终止进程？";
+                        root.dialog-detail = "即将强杀进程 " + name + " (PID " + pid + ")。强制终止可能导致该程序未保存的内容丢失，请确认当前无重要未保存数据。";
+                        root.dialog-visible = true;
+                    }
+                    deep-scan-clicked => { root.request-deep-scan(true); }
+                }
+            }
+        }
+
+        // -------------------- Tab 1: 文件解锁 --------------------
+        if active-tab == 1 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+
+            // 拖放区 + 路径输入框
+            Rectangle {
+                height: 82px;
+                border-radius: 10px;
+                background: file-dragging-over ? Theme.accent-soft : Theme.surface;
+                border-width: file-dragging-over ? 2px : 1px;
+                border-color: file-dragging-over ? Theme.accent : Theme.border;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+
+                    Text {
+                        text: file-dragging-over ? "松开鼠标立即扫描该路径占用..." : "拖入任意删不掉的文件 / 文件夹到此窗口，或手动输入路径：";
+                        color: file-dragging-over ? Theme.accent : Theme.text-secondary;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "例如：E:\\资料\\报告.docx 或 /media/usb/file";
+                            text <=> root.target-file-path;
+                            accepted => { root.scan-file-path(root.target-file-path); }
+                        }
+                        ActionButton {
+                            label: "扫描占用";
+                            primary: true;
+                            clicked => { root.scan-file-path(root.target-file-path); }
+                        }
+                        ActionButton {
+                            label: "移入回收站";
+                            enabled: root.target-file-path != "";
+                            clicked => { root.delete-target-path(root.target-file-path, true); }
+                        }
+                        ActionButton {
+                            label: "永久删除";
+                            danger: true;
+                            enabled: root.target-file-path != "";
+                            clicked => {
+                                root.dialog-mode = 2;
+                                root.dialog-pending-path = root.target-file-path;
+                                root.dialog-title = "确认永久删除目标？";
+                                root.dialog-detail = "将温和释放低风险占用后永久删除：\n" + root.target-file-path + "\n\n该操作不可恢复（建议使用「移入回收站」）。";
+                                root.dialog-visible = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            LockTable {
+                vertical-stretch: 1;
+                rows: root.file-lock-rows;
+                summary-text: root.file-lock-summary;
+                inaccessible-count: root.file-inaccessible-count;
+                release-window(pid) => { root.release-window(pid); }
+                release-graceful(pid) => { root.release-graceful(pid); }
+                release-handle(pid) => { root.release-handle(pid); }
+                release-kill-request(pid, name, risk) => {
+                    root.dialog-mode = 1;
+                    root.dialog-pending-pid = pid;
+                    root.dialog-title = "确认强制终止进程？";
+                    root.dialog-detail = "即将强杀进程 " + name + " (PID " + pid + ")。请确认当前无未保存的重要数据。";
+                    root.dialog-visible = true;
+                }
+                deep-scan-clicked => { root.request-deep-scan(false); }
+            }
+        }
+
+        // -------------------- Tab 2: 设置 --------------------
+        if active-tab == 2 : Rectangle {
+            vertical-stretch: 1;
+            background: Theme.surface;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 14px;
+                alignment: start;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "深色外观主题"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
+                        Text { text: "切换浅色/深色界面配色（纯 CPU 软渲染，低内存开销）"; color: Theme.text-secondary; font-size: 11px; }
+                    }
+                    Switch {
+                        checked <=> Theme.dark-mode;
+                        toggled => { root.dark-mode-changed(Theme.dark-mode); }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "窗口打开时实时刷新占用与写流量"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
+                        Text { text: "主窗口可见时每 1.5 秒自动更新设备写入灯与占用进程列表；关闭回托盘后立即休眠（0% CPU）"; color: Theme.text-secondary; font-size: 11px; }
+                    }
+                    Switch {
+                        checked <=> root.auto-refresh;
+                        toggled => { root.auto-refresh-changed(root.auto-refresh); }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "安全弹出写流量探测时长"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
+                        Text { text: "弹出遇阻时连续采样写流量的时间窗口（默认 500ms）"; color: Theme.text-secondary; font-size: 11px; }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        for ms in [300, 500, 800] : ActionButton {
+                            label: ms + " ms";
+                            primary: root.probe-ms == ms;
+                            clicked => {
+                                root.probe-ms = ms;
+                                root.probe-ms-changed(ms);
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border; }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "安全风控与低占用说明"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
+                    Text {
+                        text: "• 点击窗口关闭按钮将自动隐藏至系统托盘休眠，待机 CPU ≈ 0%。\n• 弹出外置设备前强制执行 500ms 写流量探测，检测到活跃写入时自动标红拦截。\n• 渲染后端：Slint winit-software（免 OpenGL/Vulkan 驱动，适配 Win7 及国产信创平台）。\n• 开源协议：GNU GPLv3。";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // 底部状态栏
+        Rectangle {
+            height: 26px;
+            border-radius: 6px;
+            background: status-is-error ? Theme.danger-bg : Theme.surface-alt;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                Text {
+                    text: root.status-banner;
+                    color: status-is-error ? Theme.danger-fg : Theme.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // 写入中拦截 / 强杀 / 永久删除确认对话框覆盖层
+    DangerDialog {
+        width: 100%;
+        height: 100%;
+        visible-dialog: root.dialog-visible;
+        dialog-mode: root.dialog-mode;
+        title: root.dialog-title;
+        detail: root.dialog-detail;
+        pending-pid: root.dialog-pending-pid;
+        pending-path: root.dialog-pending-path;
+        cancel => { root.dialog-visible = false; }
+        confirm-force-kill(pid) => {
+            root.dialog-visible = false;
+            root.release-force-kill(pid);
+        }
+        confirm-permanent-delete(path) => {
+            root.dialog-visible = false;
+            root.delete-target-path(path, false);
+        }
+    }
+}

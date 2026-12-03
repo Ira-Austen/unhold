@@ -1,0 +1,16 @@
+# 低版本 glibc (Debian 10 / glibc 2.28) 绿色便携构建镜像
+# 用于兼容统信 UOS V20/V23、银河麒麟 V10/V11 及主流国产 Linux 发行版（支持 x86_64 与 aarch64）
+FROM debian:buster-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN sed -i 's|deb.debian.org/debian|archive.debian.org/debian|g; s|security.debian.org/debian-security|archive.debian.org/debian-security|g; /buster-updates/d' /etc/apt/sources.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl build-essential pkg-config fontconfig libfontconfig1-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /workspace
+CMD ["bash", "packaging/linux/build-portable.sh"]

@@ -1,0 +1,165 @@
+import { Theme, DeviceItem } from "../theme.slint";
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: primary || danger ? 0px : 1px;
+    border-color: Theme.border;
+    background: !enabled ? Theme.surface-alt
+        : danger ? (ta.has-hover ? #b91c1c : Theme.danger-solid)
+        : primary ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : (ta.has-hover ? Theme.surface-alt : Theme.surface);
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: primary || danger ? 600 : 500;
+            color: !enabled ? Theme.text-muted
+                : (primary || danger ? #ffffff : Theme.text-primary);
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component DeviceCard inherits Rectangle {
+    in property <DeviceItem> device;
+    in property <bool> selected: false;
+    callback inspect-clicked(string);
+    callback eject-clicked(string);
+
+    background: Theme.surface;
+    border-radius: 10px;
+    border-width: selected ? 1.5px : 1px;
+    border-color: device.is-writing ? Theme.danger-fg : (selected ? Theme.accent : Theme.border);
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+
+                // 设备类型徽章
+                Rectangle {
+                    width: 60px;
+                    height: 36px;
+                    border-radius: 8px;
+                    background: Theme.accent-soft;
+                    Text {
+                        text: device.kind-label;
+                        color: Theme.accent;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: device.display-name;
+                            color: Theme.text-primary;
+                            font-size: 14px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+
+                        // 实时读写状态灯
+                        Rectangle {
+                            height: 20px;
+                            border-radius: 10px;
+                            background: device.is-writing ? Theme.danger-bg : Theme.safe-bg;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 5px;
+                                alignment: center;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 4px;
+                                    y: 6.5px;
+                                    background: device.is-writing ? Theme.danger-fg : Theme.safe-fg;
+                                }
+                                Text {
+                                    text: device.is-writing ? "写入 " + device.write-rate-text : "空闲";
+                                    color: device.is-writing ? Theme.danger-fg : Theme.safe-fg;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: device.mount-summary + "  ·  " + device.space-summary;
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                ActionButton {
+                    label: "查看占用";
+                    enabled: !device.busy;
+                    clicked => { root.inspect-clicked(device.id); }
+                }
+
+                ActionButton {
+                    label: device.busy ? "处理中..." : "安全弹出";
+                    primary: true;
+                    enabled: !device.busy;
+                    clicked => { root.eject-clicked(device.id); }
+                }
+            }
+        }
+
+        // 容量进度条
+        Rectangle {
+            height: 5px;
+            border-radius: 3px;
+            background: Theme.surface-alt;
+            clip: true;
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                height: parent.height;
+                width: parent.width * max(0.0, min(1.0, device.usage-ratio));
+                border-radius: 3px;
+                background: device.usage-ratio > 0.9 ? Theme.danger-fg : Theme.accent;
+            }
+        }
+    }
+}

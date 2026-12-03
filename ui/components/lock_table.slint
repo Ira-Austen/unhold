@@ -1,0 +1,164 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, LockRow } from "../theme.slint";
+import { ActionButton } from "device_card.slint";
+
+export component LockTable inherits Rectangle {
+    in property <[LockRow]> rows;
+    in property <string> summary-text;
+    in property <int> inaccessible-count: 0;
+
+    callback release-window(int);
+    callback release-graceful(int);
+    callback release-handle(int);
+    callback release-kill-request(int, string, int);
+    callback deep-scan-clicked();
+
+    background: Theme.surface;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 8px;
+
+            Text {
+                text: root.summary-text;
+                color: Theme.text-secondary;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            if inaccessible-count > 0 : ActionButton {
+                label: "管理员深度扫描 (" + inaccessible-count + " 个已跳过)";
+                clicked => { root.deep-scan-clicked(); }
+            }
+        }
+
+        if rows.length == 0 : Rectangle {
+            min-height: 76px;
+            border-radius: 8px;
+            background: Theme.surface-alt;
+            Text {
+                text: inaccessible-count > 0
+                    ? "当前用户下无占用进程，但存在系统高权限进程未扫描；可等待数秒重试或点击右上角深度扫描。"
+                    : "未检测到正在占用目标的进程。";
+                color: Theme.text-secondary;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
+        if rows.length > 0 : ScrollView {
+            min-height: 140px;
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                spacing: 6px;
+                for row in rows : Rectangle {
+                    border-radius: 8px;
+                    background: Theme.surface-alt;
+                    border-width: 1px;
+                    border-color: row.risk-level == 2 ? Theme.danger-fg : Theme.border;
+
+                    HorizontalLayout {
+                        padding: 8px;
+                        padding-left: 8px + min(row.depth, 4) * 14px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                // 风险等级徽标
+                                Rectangle {
+                                    height: 18px;
+                                    border-radius: 4px;
+                                    background: row.risk-level == 2 ? Theme.danger-bg
+                                        : row.risk-level == 1 ? Theme.caution-bg : Theme.safe-bg;
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        Text {
+                                            text: row.risk-label;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            color: row.risk-level == 2 ? Theme.danger-fg
+                                                : row.risk-level == 1 ? Theme.caution-fg : Theme.safe-fg;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: (row.depth > 0 ? "└ " : "") + row.name + " (PID " + row.pid + ")";
+                                    color: Theme.text-primary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: row.access-label + (row.write-rate-text != "" ? " · " + row.write-rate-text : "");
+                                    color: row.risk-level == 2 ? Theme.danger-fg : Theme.text-secondary;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            if row.sample-path != "" : Text {
+                                text: row.sample-path;
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+
+                            if row.is-explorer : ActionButton {
+                                label: "仅关窗口";
+                                primary: true;
+                                enabled: row.risk-level < 2;
+                                clicked => { root.release-window(row.pid); }
+                            }
+
+                            if !row.is-explorer && !row.is-critical : ActionButton {
+                                label: "优雅退出";
+                                enabled: row.risk-level < 2;
+                                clicked => { root.release-graceful(row.pid); }
+                            }
+
+                            if row.has-handles && row.risk-level == 0 : ActionButton {
+                                label: "仅断句柄";
+                                enabled: row.risk-level < 2;
+                                clicked => { root.release-handle(row.pid); }
+                            }
+
+                            if !row.is-critical : ActionButton {
+                                label: "强杀";
+                                danger: true;
+                                enabled: row.risk-level < 2;
+                                clicked => { root.release-kill-request(row.pid, row.name, row.risk-level); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

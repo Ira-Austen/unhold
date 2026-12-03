@@ -1,0 +1,40 @@
+[package]
+name = "unhold-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core cross-platform removable storage ejection and file lock scanning engine for unhold"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+trash.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Kernel",
+    "Win32_System_Ole",
+    "Win32_System_RestartManager",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Wdk_Foundation",
+    "Wdk_System_SystemInformation",
+    "Wdk_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+zbus.workspace = true

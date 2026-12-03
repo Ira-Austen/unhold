@@ -1,0 +1,308 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+/// 可移动设备类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceKind {
+    UsbFlash,
+    ExternalDisk,
+    OpticalDrive,
+    CardReader,
+    Unknown,
+}
+
+impl DeviceKind {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::UsbFlash => "U 盘",
+            Self::ExternalDisk => "移动硬盘",
+            Self::OpticalDrive => "光驱",
+            Self::CardReader => "读卡器",
+            Self::Unknown => "外置存储",
+        }
+    }
+}
+
+/// 可移动存储设备信息
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemovableDevice {
+    /// Win: 卷 GUID/盘符 (如 "E:"); Linux: UDisks2 ObjectPath 或 /dev/sdX
+    pub id: String,
+    /// 卷标 + 型号，如 "KINGSTON (E:)"
+    pub display_name: String,
+    /// 挂载路径列表（Linux 多分区移动硬盘可能有多个挂载点）
+    pub mount_points: Vec<PathBuf>,
+    /// Linux: "sdb", Win: "\\\\.\\PhysicalDrive2"
+    pub block_device: Option<String>,
+    pub kind: DeviceKind,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    /// 是否支持物理弹仓（如光驱）
+    pub can_eject_media: bool,
+    /// 是否支持安全下电（移动硬盘/U盘）
+    pub can_power_off: bool,
+}
+
+impl RemovableDevice {
+    pub fn used_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.available_bytes)
+    }
+
+    pub fn usage_ratio(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.used_bytes() as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// 扫描目标
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LockTarget {
+    File(PathBuf),
+    Directory(PathBuf),
+    Device(RemovableDevice),
+}
+
+impl LockTarget {
+    pub fn from_path(path: impl AsRef<Path>) -> Self {
+        let p = path.as_ref().to_path_buf();
+        if p.is_dir() {
+            Self::Directory(p)
+        } else {
+            Self::File(p)
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::File(p) | Self::Directory(p) => p.display().to_string(),
+            Self::Device(d) => d.display_name.clone(),
+        }
+    }
+
+    pub fn root_paths(&self) -> Vec<PathBuf> {
+        match self {
+            Self::File(p) | Self::Directory(p) => vec![p.clone()],
+            Self::Device(d) => d.mount_points.clone(),
+        }
+    }
+}
+
+/// 句柄/进程对目标的访问方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AccessMode {
+    Unknown,
+    WorkingDir,
+    ReadOnly,
+    MemoryMapped,
+    Write,
+}
+
+impl AccessMode {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::WorkingDir => "目录停留 (CWD)",
+            Self::ReadOnly => "只读句柄",
+            Self::MemoryMapped => "内存映射",
+            Self::Write => "写入句柄",
+            Self::Unknown => "未知访问",
+        }
+    }
+
+    /// 合并同一进程的多个访问模式，保留最高风险的模式
+    pub fn merge(self, other: Self) -> Self {
+        self.max(other)
+    }
+}
+
+/// 综合风险等级（决定 UI 颜色与按钮策略）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RiskLevel {
+    /// 绿色：仅目录停留或只读句柄，且无写入流量
+    Safe,
+    /// 黄色：含写权限句柄或系统关键进程（如 explorer），但当前无写入流量
+    Caution,
+    /// 红色高危：检测到持续写入流量或在途 I/O，严禁一键强杀
+    ActiveWrite,
+}
+
+impl RiskLevel {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Safe => "安全可释放",
+            Self::Caution => "谨慎处理",
+            Self::ActiveWrite => "正在写入 (高危)",
+        }
+    }
+}
+
+/// 单条进程占用记录
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockEntry {
+    pub pid: u32,
+    pub ppid: Option<u32>,
+    /// 进程名，如 "wps.exe" / "bash"
+    pub name: String,
+    pub exe_path: Option<PathBuf>,
+    pub user: Option<String>,
+    pub is_current_user: bool,
+    /// 如 explorer.exe / csrss.exe / systemd 等，禁止直接强杀
+    pub is_system_critical: bool,
+    pub access_mode: AccessMode,
+    pub risk: RiskLevel,
+    /// 进程级实时写入速率 (Bytes/s)
+    pub write_bytes_per_sec: u64,
+    /// 命中的具体文件路径列表（最多截断展示前 N 条）
+    pub locked_paths: Vec<PathBuf>,
+    /// Win 句柄值或 Linux fd 编号（供进阶单句柄操作）
+    pub raw_handles: Vec<u64>,
+}
+
+/// 扫描结果汇总
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanResult {
+    pub target: String,
+    pub entries: Vec<LockEntry>,
+    /// 目标设备实时写入速率 (Bytes/s)
+    pub device_write_bps: u64,
+    /// 设备未完成在途 I/O 数量
+    pub in_flight_io: u64,
+    /// 因无管理员/root 权限跳过扫描的进程数
+    pub inaccessible_process_count: u32,
+    pub scan_duration_ms: u64,
+}
+
+impl ScanResult {
+    pub fn has_active_write(&self) -> bool {
+        self.device_write_bps > 0
+            || self.in_flight_io > 0
+            || self
+                .entries
+                .iter()
+                .any(|e| e.risk == RiskLevel::ActiveWrite)
+    }
+
+    pub fn highest_risk(&self) -> RiskLevel {
+        if self.has_active_write() {
+            return RiskLevel::ActiveWrite;
+        }
+        self.entries
+            .iter()
+            .map(|e| e.risk)
+            .max()
+            .unwrap_or(RiskLevel::Safe)
+    }
+}
+
+/// 写流量采样结果
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct IoProbeSample {
+    pub write_bytes_per_sec: u64,
+    pub in_flight_io: u64,
+    pub sample_duration_ms: u64,
+}
+
+impl IoProbeSample {
+    pub fn is_active(&self) -> bool {
+        self.write_bytes_per_sec > 0 || self.in_flight_io > 0
+    }
+}
+
+/// 释放动作级别
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReleaseAction {
+    /// 仅关闭停留在目标盘的文件管理器窗口（不杀桌面进程）
+    CloseExplorerWindow,
+    /// Win: WM_CLOSE / Linux: SIGTERM（等待程序自行落盘退出）
+    GracefulClose,
+    /// [Win 进阶] 仅断开指定只读句柄，不杀进程
+    CloseHandleOnly,
+    /// Win: TerminateProcess / Linux: SIGKILL
+    ForceTerminate,
+}
+
+/// 弹出执行结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EjectOutcome {
+    pub device_id: String,
+    pub flushed: bool,
+    pub unmounted: bool,
+    pub media_ejected: bool,
+    pub powered_off: bool,
+    pub message: String,
+}
+
+/// 安全删除结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteOutcome {
+    pub path: PathBuf,
+    pub moved_to_trash: bool,
+    pub released_pids: Vec<u32>,
+}
+
+/// 统一错误类型（与 CLI 退出码严格对应）
+#[derive(Debug, Error)]
+pub enum UnholdError {
+    #[error("设备或目标正在被占用: {message}")]
+    Busy {
+        message: String,
+        scan: Option<Box<ScanResult>>,
+    },
+
+    #[error("检测到活跃写入流量 ({write_bps} B/s, 在途 I/O: {in_flight_io})，已拦截高危操作")]
+    ActiveWriteBlocked {
+        write_bps: u64,
+        in_flight_io: u64,
+        scan: Option<Box<ScanResult>>,
+    },
+
+    #[error("权限不足: {0}")]
+    PermissionDenied(String),
+
+    #[error("目标不存在或已被拔出: {0}")]
+    NotFound(String),
+
+    #[error("当前平台或环境不支持该操作: {0}")]
+    Unsupported(String),
+
+    #[error("系统错误: {0}")]
+    System(String),
+}
+
+impl UnholdError {
+    /// 统一 CLI 退出码规范：
+    /// 0 成功 | 1 一般错误 | 2 被占用 | 3 活跃写入高危拦截 | 4 权限不足 | 5 不存在
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Busy { .. } => 2,
+            Self::ActiveWriteBlocked { .. } => 3,
+            Self::PermissionDenied(_) => 4,
+            Self::NotFound(_) => 5,
+            Self::Unsupported(_) | Self::System(_) => 1,
+        }
+    }
+}
+
+/// 格式化字节容量（如 14.8 GB）
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
+/// 格式化写入速率（如 18.4 MB/s）
+pub fn format_rate(bps: u64) -> String {
+    format!("{}/s", format_bytes(bps))
+}

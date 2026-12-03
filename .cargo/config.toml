@@ -1,0 +1,15 @@
+[build]
+# 按本机内存设置上限，避免多 rustc 并发占满内存
+jobs = 4
+
+# Windows：优先使用 rustc 自带的 rust-lld 链接器（更快、峰值内存更低）
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.i686-pc-windows-msvc]
+linker = "rust-lld"
+
+# Linux 本机开发可选：若系统已安装 clang 与 mold（sudo apt install clang mold），取消下方注释
+# [target.x86_64-unknown-linux-gnu]
+# linker = "clang"
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]

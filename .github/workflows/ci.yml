@@ -1,0 +1,101 @@
+name: CI / CD
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            run_tests: true
+          - arch: x86
+            target: i686-pc-windows-msvc
+            run_tests: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: win-${{ matrix.arch }}
+
+      - name: Run workspace tests (x64)
+        if: matrix.run_tests
+        run: cargo test --workspace
+
+      - name: Build Release binaries (${{ matrix.arch }})
+        run: cargo build --release --workspace --target ${{ matrix.target }}
+
+      - name: Package Windows portable artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/unhold.exe" "dist/unhold-windows-${{ matrix.arch }}.exe"
+          Copy-Item "target/${{ matrix.target }}/release/unhold-cli.exe" "dist/unhold-cli-windows-${{ matrix.arch }}.exe"
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unhold-windows-${{ matrix.arch }}
+          path: dist/
+
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64
+
+      - name: Install minimal fontconfig & xkbcommon dev headers
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev
+
+      - name: Run core unit tests (Linux)
+        run: cargo test -p unhold-core
+
+      - name: Build Linux portable tarball
+        run: bash packaging/linux/build-portable.sh 0.1.0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unhold-linux-x86_64
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [ windows, linux ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

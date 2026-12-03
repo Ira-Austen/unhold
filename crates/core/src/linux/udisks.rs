@@ -1,0 +1,401 @@
+use crate::model::{DeviceKind, RemovableDevice, UnholdError};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::path::PathBuf;
+use zbus::blocking::fdo::ObjectManagerProxy;
+use zbus::blocking::{Connection, Proxy};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+const UDISKS2_SERVICE: &str = "org.freedesktop.UDisks2";
+const UDISKS2_PATH: &str = "/org/freedesktop/UDisks2";
+const IFACE_DRIVE: &str = "org.freedesktop.UDisks2.Drive";
+const IFACE_BLOCK: &str = "org.freedesktop.UDisks2.Block";
+const IFACE_FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
+
+#[derive(Debug, Clone)]
+pub(crate) struct DriveInfo {
+    pub drive_path: String,
+    pub block_device: Option<String>,
+    pub device_node: Option<PathBuf>,
+    pub filesystem_paths: Vec<String>,
+    pub mount_points: Vec<PathBuf>,
+    pub optical: bool,
+    pub ejectable: bool,
+    pub can_power_off: bool,
+}
+
+/// 通过纯 Rust zbus 查询 org.freedesktop.UDisks2 枚举外置设备（多分区移动硬盘自动聚合）
+pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
+    let conn = Connection::system()
+        .map_err(|e| UnholdError::System(format!("连接系统 D-Bus 失败: {e}")))?;
+    let manager = ObjectManagerProxy::builder(&conn)
+        .destination(UDISKS2_SERVICE)
+        .map_err(|e| UnholdError::System(e.to_string()))?
+        .path(UDISKS2_PATH)
+        .map_err(|e| UnholdError::System(e.to_string()))?
+        .build()
+        .map_err(|e| UnholdError::System(format!("构建 UDisks2 ObjectManager 失败: {e}")))?;
+
+    let objects = manager
+        .get_managed_objects()
+        .map_err(|e| UnholdError::System(format!("调用 UDisks2.GetManagedObjects 失败: {e}")))?;
+
+    // 第一遍：收集外置 Drive 对象
+    struct RawDrive {
+        path: String,
+        vendor: String,
+        model: String,
+        bus: String,
+        removable: bool,
+        optical: bool,
+        ejectable: bool,
+        can_power_off: bool,
+        size: u64,
+        block_name: Option<String>,
+        mount_points: Vec<PathBuf>,
+        labels: Vec<String>,
+    }
+
+    let mut drives: HashMap<String, RawDrive> = HashMap::new();
+
+    for (obj_path, ifaces) in &objects {
+        let Some(props) = find_iface(ifaces, IFACE_DRIVE) else {
+            continue;
+        };
+        let removable = get_bool(props, "Removable")
+            || get_bool(props, "MediaRemovable");
+        let bus = get_string(props, "ConnectionBus");
+        let optical = get_bool(props, "Optical");
+
+        if !removable && !bus.eq_ignore_ascii_case("usb") && !optical {
+            continue;
+        }
+
+        drives.insert(
+            obj_path.to_string(),
+            RawDrive {
+                path: obj_path.to_string(),
+                vendor: get_string(props, "Vendor"),
+                model: get_string(props, "Model"),
+                bus,
+                removable,
+                optical,
+                ejectable: get_bool(props, "Ejectable"),
+                can_power_off: get_bool(props, "CanPowerOff"),
+                size: get_u64(props, "Size"),
+                block_name: None,
+                mount_points: Vec::new(),
+                labels: Vec::new(),
+            },
+        );
+    }
+
+    // 第二遍：将同一 Drive 下的所有 Block / Filesystem 挂载点聚合到一个设备卡片
+    for (_obj_path, ifaces) in &objects {
+        let Some(block_props) = find_iface(ifaces, IFACE_BLOCK) else {
+            continue;
+        };
+        let Some(drive_ref) = get_object_path(block_props, "Drive") else {
+            continue;
+        };
+        let Some(drive) = drives.get_mut(&drive_ref) else {
+            continue;
+        };
+
+        let dev_node = get_byte_path(block_props, "Device");
+        let label = get_string(block_props, "IdLabel");
+        if !label.is_empty() && !drive.labels.contains(&label) {
+            drive.labels.push(label);
+        }
+
+        // 取整盘块设备名（如 "/dev/sdb" -> "sdb"），用于 /sys/block/<dev>/stat 写流量检测
+        if let Some(node) = dev_node {
+            if let Some(name) = node.strip_prefix("/dev/") {
+                let is_whole_disk = !has_iface(ifaces, "org.freedesktop.UDisks2.Partition");
+                if is_whole_disk || drive.block_name.is_none() {
+                    drive.block_name = Some(name.to_string());
+                }
+            }
+        }
+
+        if let Some(fs_props) = find_iface(ifaces, IFACE_FILESYSTEM) {
+            for mp in get_mount_points(fs_props) {
+                if !drive.mount_points.contains(&mp) {
+                    drive.mount_points.push(mp);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(drives.len());
+    for (_key, d) in drives {
+        let kind = if d.optical {
+            DeviceKind::OpticalDrive
+        } else if d.bus.eq_ignore_ascii_case("sdio") {
+            DeviceKind::CardReader
+        } else if d.bus.eq_ignore_ascii_case("usb") && !d.removable {
+            DeviceKind::ExternalDisk
+        } else if d.bus.eq_ignore_ascii_case("usb") {
+            DeviceKind::UsbFlash
+        } else {
+            DeviceKind::Unknown
+        };
+
+        let (total_bytes, available_bytes) = compute_mount_space(&d.mount_points, d.size);
+        let hardware_name = [d.vendor.trim(), d.model.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let display_name = match (d.labels.first(), hardware_name.is_empty()) {
+            (Some(label), false) => format!("{label} · {hardware_name}"),
+            (Some(label), true) => label.clone(),
+            (None, false) => hardware_name,
+            (None, true) => format!(
+                "{} ({})",
+                kind.label_zh(),
+                d.block_name.as_deref().unwrap_or(&d.path)
+            ),
+        };
+
+        out.push(RemovableDevice {
+            id: d.path,
+            display_name,
+            mount_points: d.mount_points,
+            block_device: d.block_name,
+            kind,
+            total_bytes,
+            available_bytes,
+            can_eject_media: d.optical && d.ejectable,
+            can_power_off: d.can_power_off,
+        });
+    }
+
+    out.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    Ok(out)
+}
+
+pub(crate) fn find_drive_info(device: &RemovableDevice) -> Result<DriveInfo, UnholdError> {
+    let conn = Connection::system()
+        .map_err(|e| UnholdError::System(format!("连接系统 D-Bus 失败: {e}")))?;
+    let manager = ObjectManagerProxy::builder(&conn)
+        .destination(UDISKS2_SERVICE)
+        .map_err(|e| UnholdError::System(e.to_string()))?
+        .path(UDISKS2_PATH)
+        .map_err(|e| UnholdError::System(e.to_string()))?
+        .build()
+        .map_err(|e| UnholdError::System(e.to_string()))?;
+
+    let objects = manager
+        .get_managed_objects()
+        .map_err(|e| UnholdError::System(e.to_string()))?;
+
+    let mut info = DriveInfo {
+        drive_path: device.id.clone(),
+        block_device: device.block_device.clone(),
+        device_node: device.block_device.as_ref().map(|b| PathBuf::from(format!("/dev/{b}"))),
+        filesystem_paths: Vec::new(),
+        mount_points: Vec::new(),
+        optical: device.kind == DeviceKind::OpticalDrive,
+        ejectable: device.can_eject_media,
+        can_power_off: device.can_power_off,
+    };
+
+    let mut found_drive = false;
+    for (obj_path, ifaces) in &objects {
+        if obj_path.as_str() == device.id {
+            if let Some(props) = find_iface(ifaces, IFACE_DRIVE) {
+                found_drive = true;
+                info.optical = get_bool(props, "Optical");
+                info.ejectable = get_bool(props, "Ejectable");
+                info.can_power_off = get_bool(props, "CanPowerOff");
+            }
+        }
+    }
+
+    for (obj_path, ifaces) in &objects {
+        let Some(block_props) = find_iface(ifaces, IFACE_BLOCK) else {
+            continue;
+        };
+        let Some(drive_ref) = get_object_path(block_props, "Drive") else {
+            continue;
+        };
+        if drive_ref != device.id {
+            continue;
+        }
+        found_drive = true;
+        if let Some(node) = get_byte_path(block_props, "Device") {
+            if !has_iface(ifaces, "org.freedesktop.UDisks2.Partition") {
+                info.device_node = Some(PathBuf::from(&node));
+            }
+        }
+        if let Some(fs_props) = find_iface(ifaces, IFACE_FILESYSTEM) {
+            let mps = get_mount_points(fs_props);
+            if !mps.is_empty() {
+                info.filesystem_paths.push(obj_path.to_string());
+                info.mount_points.extend(mps);
+            }
+        }
+    }
+
+    if !found_drive {
+        return Err(UnholdError::NotFound(format!(
+            "UDisks2 中未找到设备: {}",
+            device.id
+        )));
+    }
+    Ok(info)
+}
+
+pub(crate) fn unmount_filesystem(fs_obj_path: &str) -> Result<(), UnholdError> {
+    let conn = Connection::system()
+        .map_err(|e| UnholdError::System(format!("连接系统 D-Bus 失败: {e}")))?;
+    let proxy = Proxy::new(&conn, UDISKS2_SERVICE, fs_obj_path, IFACE_FILESYSTEM)
+        .map_err(|e| UnholdError::System(e.to_string()))?;
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let res: zbus::Result<()> = proxy.call("Unmount", &(options,));
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("DeviceBusy") || msg.contains("target is busy") {
+                Err(UnholdError::Busy {
+                    message: format!("分区 {fs_obj_path} 正在被使用，无法卸载"),
+                    scan: None,
+                })
+            } else if msg.contains("NotAuthorized") {
+                Err(UnholdError::PermissionDenied(format!(
+                    "UDisks2 拒绝卸载 {fs_obj_path}（需要授权）"
+                )))
+            } else {
+                Err(UnholdError::System(format!("UDisks2 Unmount 失败: {msg}")))
+            }
+        }
+    }
+}
+
+pub(crate) fn drive_eject(drive_obj_path: &str) -> Result<(), UnholdError> {
+    let conn = Connection::system()
+        .map_err(|e| UnholdError::System(format!("连接系统 D-Bus 失败: {e}")))?;
+    let proxy = Proxy::new(&conn, UDISKS2_SERVICE, drive_obj_path, IFACE_DRIVE)
+        .map_err(|e| UnholdError::System(e.to_string()))?;
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let _: () = proxy
+        .call("Eject", &(options,))
+        .map_err(|e| UnholdError::System(format!("UDisks2 Drive.Eject 失败: {e}")))?;
+    Ok(())
+}
+
+pub(crate) fn drive_power_off(drive_obj_path: &str) -> Result<(), UnholdError> {
+    let conn = Connection::system()
+        .map_err(|e| UnholdError::System(format!("连接系统 D-Bus 失败: {e}")))?;
+    let proxy = Proxy::new(&conn, UDISKS2_SERVICE, drive_obj_path, IFACE_DRIVE)
+        .map_err(|e| UnholdError::System(e.to_string()))?;
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let _: () = proxy
+        .call("PowerOff", &(options,))
+        .map_err(|e| UnholdError::System(format!("UDisks2 Drive.PowerOff 失败: {e}")))?;
+    Ok(())
+}
+
+fn compute_mount_space(mounts: &[PathBuf], fallback_size: u64) -> (u64, u64) {
+    let mut total = 0u64;
+    let mut avail = 0u64;
+    for mp in mounts {
+        if let Ok(cstr) = CString::new(mp.to_string_lossy().as_bytes()) {
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) };
+            if rc == 0 {
+                let frsize = stat.f_frsize as u64;
+                total = total.saturating_add((stat.f_blocks as u64).saturating_mul(frsize));
+                avail = avail.saturating_add((stat.f_bavail as u64).saturating_mul(frsize));
+            }
+        }
+    }
+    if total == 0 {
+        (fallback_size, 0)
+    } else {
+        (total, avail)
+    }
+}
+
+fn find_iface<'a>(
+    ifaces: &'a HashMap<zbus::names::OwnedInterfaceName, HashMap<String, OwnedValue>>,
+    name: &str,
+) -> Option<&'a HashMap<String, OwnedValue>> {
+    ifaces
+        .iter()
+        .find(|(k, _)| k.as_str() == name)
+        .map(|(_, v)| v)
+}
+
+fn has_iface(
+    ifaces: &HashMap<zbus::names::OwnedInterfaceName, HashMap<String, OwnedValue>>,
+    name: &str,
+) -> bool {
+    ifaces.keys().any(|k| k.as_str() == name)
+}
+
+fn get_bool(props: &HashMap<String, OwnedValue>, key: &str) -> bool {
+    props
+        .get(key)
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false)
+}
+
+fn get_u64(props: &HashMap<String, OwnedValue>, key: &str) -> u64 {
+    props
+        .get(key)
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+fn get_string(props: &HashMap<String, OwnedValue>, key: &str) -> String {
+    props
+        .get(key)
+        .and_then(|v| <&str>::try_from(v).ok())
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
+fn get_object_path(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+    props
+        .get(key)
+        .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+        .map(|p| p.to_string())
+        .filter(|s| s != "/")
+}
+
+fn get_byte_path(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+    let raw: Vec<u8> = props.get(key)?.clone().try_into().ok()?;
+    let trimmed = raw
+        .split(|&b| b == 0)
+        .next()
+        .unwrap_or(&raw);
+    let s = String::from_utf8_lossy(trimmed).into_owned();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn get_mount_points(props: &HashMap<String, OwnedValue>) -> Vec<PathBuf> {
+    let Some(val) = props.get("MountPoints") else {
+        return Vec::new();
+    };
+    let Ok(arrays): Result<Vec<Vec<u8>>, _> = val.clone().try_into() else {
+        return Vec::new();
+    };
+    arrays
+        .into_iter()
+        .filter_map(|raw| {
+            let trimmed = raw.split(|&b| b == 0).next().unwrap_or(&raw);
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(String::from_utf8_lossy(trimmed).into_owned()))
+            }
+        })
+        .collect()
+}

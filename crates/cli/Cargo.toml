@@ -1,0 +1,27 @@
+[package]
+name = "unhold-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI frontend and on-demand elevation helper for unhold"
+
+[[bin]]
+name = "unhold-cli"
+path = "src/main.rs"
+
+[dependencies]
+unhold-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
