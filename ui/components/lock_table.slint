@@ -1,6 +1,5 @@
-import { ScrollView } from "std-widgets.slint";
 import { Theme, LockRow } from "../theme.slint";
-import { ActionButton } from "device_card.slint";
+import { ActionButton } from "controls.slint";
 
 export component LockTable inherits Rectangle {
     in property <[LockRow]> rows;
@@ -20,7 +19,7 @@ export component LockTable inherits Rectangle {
     border-color: Theme.border;
 
     VerticalLayout {
-        padding: 10px;
+        padding: 12px;
         spacing: 8px;
 
         HorizontalLayout {
@@ -30,7 +29,7 @@ export component LockTable inherits Rectangle {
             Text {
                 text: root.summary-text;
                 color: Theme.text-secondary;
-                font-size: 12px;
+                font-size: 13px;
                 vertical-alignment: center;
                 overflow: elide;
                 horizontal-stretch: 1;
@@ -43,125 +42,148 @@ export component LockTable inherits Rectangle {
         }
 
         if rows.length == 0 : Rectangle {
-            min-height: 72px;
+            min-height: 76px;
             vertical-stretch: 1;
             border-radius: 8px;
             background: Theme.surface-alt;
             Text {
                 text: inaccessible-count > 0 && !is-elevated
-                    ? "暂未发现占用进程（可能存在系统级进程，可点击右上角提权深度扫描）"
+                    ? "暂未发现占用进程（可能存在系统进程，可点击右上角提权深度扫描）"
                     : "当前无进程占用";
                 color: Theme.text-secondary;
-                font-size: 12px;
+                font-size: 13px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 wrap: word-wrap;
             }
         }
 
-        if rows.length > 0 : ScrollView {
-            min-height: 120px;
+        // 无丑陋经典滚动条的极简滚动列表（仅内容溢出时右侧显示细条指示器）
+        if rows.length > 0 : Rectangle {
             vertical-stretch: 1;
+            min-height: 120px;
+            clip: true;
 
-            VerticalLayout {
-                spacing: 6px;
-                for row in rows : Rectangle {
-                    border-radius: 8px;
-                    background: Theme.surface-alt;
-                    border-width: 1px;
-                    border-color: row.risk-level == 2 ? Theme.danger-fg : transparent;
+            flick := Flickable {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                content-width: parent.width - (self.content-height > self.height ? 8px : 0px);
+                content-height: list-col.preferred-height;
 
-                    HorizontalLayout {
-                        padding: 8px;
-                        padding-left: 10px + min(row.depth, 4) * 14px;
-                        spacing: 8px;
-                        alignment: space-between;
+                list-col := VerticalLayout {
+                    width: parent.width;
+                    spacing: 6px;
 
-                        VerticalLayout {
-                            spacing: 3px;
-                            horizontal-stretch: 1;
+                    for row in rows : Rectangle {
+                        border-radius: 8px;
+                        background: Theme.surface-alt;
+                        border-width: 1px;
+                        border-color: row.risk-level == 2 ? Theme.danger-fg : Theme.border;
 
-                            HorizontalLayout {
-                                spacing: 6px;
+                        HorizontalLayout {
+                            padding: 9px;
+                            padding-left: 10px + min(row.depth, 4) * 14px;
+                            spacing: 8px;
+                            alignment: space-between;
 
-                                // 风险等级徽标
-                                Rectangle {
-                                    height: 18px;
-                                    border-radius: 4px;
-                                    background: row.risk-level == 2 ? Theme.danger-bg
-                                        : row.risk-level == 1 ? Theme.caution-bg : Theme.safe-bg;
-                                    HorizontalLayout {
-                                        padding-left: 6px;
-                                        padding-right: 6px;
-                                        Text {
-                                            text: row.risk-label;
-                                            font-size: 10px;
-                                            font-weight: 700;
-                                            color: row.risk-level == 2 ? Theme.danger-fg
-                                                : row.risk-level == 1 ? Theme.caution-fg : Theme.safe-fg;
-                                            vertical-alignment: center;
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+
+                                    Rectangle {
+                                        height: 20px;
+                                        border-radius: 4px;
+                                        background: row.risk-level == 2 ? Theme.danger-bg
+                                            : row.risk-level == 1 ? Theme.caution-bg : Theme.safe-bg;
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            Text {
+                                                text: row.risk-label;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                color: row.risk-level == 2 ? Theme.danger-fg
+                                                    : row.risk-level == 1 ? Theme.caution-fg : Theme.safe-fg;
+                                                vertical-alignment: center;
+                                            }
                                         }
+                                    }
+
+                                    Text {
+                                        text: (row.depth > 0 ? "└ " : "") + row.name;
+                                        color: Theme.text-primary;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: "PID " + row.pid + " · " + row.access-label
+                                            + (row.write-rate-text != "" ? " · " + row.write-rate-text : "");
+                                        color: row.risk-level == 2 ? Theme.danger-fg : Theme.text-secondary;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                 }
 
-                                Text {
-                                    text: (row.depth > 0 ? "└ " : "") + row.name;
-                                    color: Theme.text-primary;
-                                    font-size: 12.5px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                }
-
-                                Text {
-                                    text: "PID " + row.pid + " · " + row.access-label
-                                        + (row.write-rate-text != "" ? " · " + row.write-rate-text : "");
-                                    color: row.risk-level == 2 ? Theme.danger-fg : Theme.text-secondary;
-                                    font-size: 11px;
-                                    vertical-alignment: center;
+                                if row.sample-path != "" : Text {
+                                    text: row.sample-path;
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
                                     overflow: elide;
                                 }
                             }
 
-                            if row.sample-path != "" : Text {
-                                text: row.sample-path;
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                                overflow: elide;
-                            }
-                        }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: end;
 
-                        HorizontalLayout {
-                            spacing: 5px;
-                            alignment: end;
+                                if row.is-explorer : ActionButton {
+                                    label: "关闭窗口";
+                                    primary: true;
+                                    enabled: row.risk-level < 2;
+                                    clicked => { root.release-window(row.pid); }
+                                }
 
-                            if row.is-explorer : ActionButton {
-                                label: "关闭窗口";
-                                primary: true;
-                                enabled: row.risk-level < 2;
-                                clicked => { root.release-window(row.pid); }
-                            }
+                                if !row.is-explorer && !row.is-critical : ActionButton {
+                                    label: "优雅退出";
+                                    enabled: row.risk-level < 2;
+                                    clicked => { root.release-graceful(row.pid); }
+                                }
 
-                            if !row.is-explorer && !row.is-critical : ActionButton {
-                                label: "优雅退出";
-                                enabled: row.risk-level < 2;
-                                clicked => { root.release-graceful(row.pid); }
-                            }
+                                if row.has-handles && row.risk-level == 0 : ActionButton {
+                                    label: "断开句柄";
+                                    enabled: row.risk-level < 2;
+                                    clicked => { root.release-handle(row.pid); }
+                                }
 
-                            if row.has-handles && row.risk-level == 0 : ActionButton {
-                                label: "断开句柄";
-                                enabled: row.risk-level < 2;
-                                clicked => { root.release-handle(row.pid); }
-                            }
-
-                            if !row.is-critical : ActionButton {
-                                label: "强杀";
-                                danger: true;
-                                enabled: row.risk-level < 2;
-                                clicked => { root.release-kill-request(row.pid, row.name, row.risk-level); }
+                                if !row.is-critical : ActionButton {
+                                    label: "强杀";
+                                    danger: true;
+                                    enabled: row.risk-level < 2;
+                                    clicked => { root.release-kill-request(row.pid, row.name, row.risk-level); }
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            // 细长圆角滚动条指示器（仅溢出时自动出现）
+            if flick.content-height > flick.height : Rectangle {
+                x: parent.width - 4px;
+                y: (-flick.content-y / max(1px, flick.content-height)) * parent.height;
+                width: 4px;
+                height: max(24px, (flick.height / max(1px, flick.content-height)) * parent.height);
+                border-radius: 2px;
+                background: Theme.scrollbar-thumb;
+                opacity: 0.65;
             }
         }
     }

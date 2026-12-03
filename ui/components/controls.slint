@@ -1,0 +1,141 @@
+import { Theme } from "../theme.slint";
+
+/// 统一圆角按钮（清晰边框与高对比度悬停态）
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> subtle: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 7px;
+    border-width: primary || danger || subtle ? 0px : 1px;
+    border-color: Theme.border-strong;
+    background: !enabled ? Theme.surface-alt
+        : danger ? (ta.has-hover ? #b91c1c : Theme.danger-solid)
+        : primary ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
+        : subtle ? (ta.has-hover ? Theme.surface-alt : transparent)
+        : (ta.has-hover ? Theme.surface-alt : Theme.surface);
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: primary || danger ? 700 : 400;
+            color: !enabled ? Theme.text-muted
+                : (primary || danger ? #ffffff : Theme.text-primary);
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 高对比度自绘拨动开关（深色与浅色模式下开/关状态均清晰分明）
+export component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    width: 42px;
+    height: 24px;
+    border-radius: 12px;
+    border-width: checked ? 0px : 1.5px;
+    border-color: Theme.switch-off-border;
+    background: checked ? Theme.accent : Theme.switch-off-bg;
+
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        y: 3px;
+        x: root.checked ? 21px : 3px;
+        background: Theme.switch-knob;
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+/// 自绘深浅双主题文本输入框（彻底消除 std LineEdit 在深色模式下的白底违和感）
+export component StyledInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    callback accepted();
+
+    height: 34px;
+    border-radius: 7px;
+    background: Theme.input-bg;
+    border-width: ti.has-focus ? 1.5px : 1px;
+    border-color: ti.has-focus ? Theme.accent : Theme.border-strong;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 6px;
+        spacing: 6px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "" : Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            ti := TextInput {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                color: Theme.text-primary;
+                font-size: 13px;
+                vertical-alignment: center;
+                single-line: true;
+                selection-background-color: Theme.accent-soft;
+                selection-foreground-color: Theme.text-primary;
+                accepted => { root.accepted(); }
+            }
+        }
+
+        if root.text != "" : Rectangle {
+            width: 22px;
+            height: 22px;
+            y: 6px;
+            border-radius: 11px;
+            background: clear-ta.has-hover ? Theme.surface-alt : transparent;
+
+            Text {
+                text: "×";
+                color: Theme.text-secondary;
+                font-size: 14px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            clear-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.text = ""; }
+            }
+        }
+    }
+}

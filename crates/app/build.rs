@@ -3,9 +3,11 @@ use std::path::Path;
 fn main() {
     println!("cargo:rerun-if-changed=../../ui/app.slint");
     println!("cargo:rerun-if-changed=../../ui/theme.slint");
+    println!("cargo:rerun-if-changed=../../ui/components/controls.slint");
     println!("cargo:rerun-if-changed=../../ui/components/device_card.slint");
     println!("cargo:rerun-if-changed=../../ui/components/lock_table.slint");
     println!("cargo:rerun-if-changed=../../ui/components/danger_dialog.slint");
+    println!("cargo:rerun-if-changed=../../assets/icon.svg");
 
     slint_build::compile("../../ui/app.slint").expect("Slint UI 编译失败");
 

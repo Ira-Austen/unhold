@@ -1,5 +1,5 @@
 import { Theme } from "../theme.slint";
-import { ActionButton } from "device_card.slint";
+import { ActionButton } from "controls.slint";
 
 export component DangerDialog inherits Rectangle {
     in property <bool> visible-dialog: false;
@@ -44,7 +44,7 @@ export component DangerDialog inherits Rectangle {
                         Text {
                             text: "!";
                             color: Theme.danger-fg;
-                            font-weight: 800;
+                            font-weight: 700;
                             font-size: 14px;
                             horizontal-alignment: center;
                             vertical-alignment: center;
@@ -62,7 +62,7 @@ export component DangerDialog inherits Rectangle {
                 Text {
                     text: root.detail;
                     color: Theme.text-primary;
-                    font-size: 12px;
+                    font-size: 13px;
                     wrap: word-wrap;
                 }
 

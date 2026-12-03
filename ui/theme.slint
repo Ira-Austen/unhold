@@ -1,30 +1,44 @@
-// 全局主题与中文字体策略（复用系统自带字体，不打包字体文件以保持二进制极简）
+// 全局主题色板（高对比度浅色 / 深色双主题，适配软件渲染清晰文字）
 export global Theme {
     in-out property <bool> dark-mode: false;
 
-    out property <color> bg: dark-mode ? #12151c : #f4f6f9;
-    out property <color> surface: dark-mode ? #1b202b : #ffffff;
-    out property <color> surface-alt: dark-mode ? #232a38 : #eef2f6;
-    out property <color> border: dark-mode ? #2e3748 : #dce2ea;
+    out property <color> bg: dark-mode ? #0f141d : #f3f6fa;
+    out property <color> surface: dark-mode ? #171e2b : #ffffff;
+    out property <color> surface-alt: dark-mode ? #20293a : #eef2f7;
+    out property <color> input-bg: dark-mode ? #0d121b : #ffffff;
+    out property <color> border: dark-mode ? #2f3b52 : #d5dde8;
+    out property <color> border-strong: dark-mode ? #475878 : #bcc7d6;
+    out property <color> tab-active-bg: dark-mode ? #2b374d : #ffffff;
+    out property <color> tab-active-border: dark-mode ? #445575 : #d0dae6;
 
-    out property <color> text-primary: dark-mode ? #f0f4f8 : #17202e;
-    out property <color> text-secondary: dark-mode ? #98a4b8 : #5a677a;
-    out property <color> text-muted: dark-mode ? #6e7b91 : #8592a6;
+    // 开关控件高对比度配色（确保深色模式下关闭态也清晰可辨）
+    out property <color> switch-off-bg: dark-mode ? #2d384d : #cbd5e1;
+    out property <color> switch-off-border: dark-mode ? #5a6c8c : #94a3b8;
+    out property <color> switch-knob: #ffffff;
 
-    out property <color> accent: #2563eb;
-    out property <color> accent-hover: #1d4ed8;
-    out property <color> accent-soft: dark-mode ? #1e325c : #e8f0fe;
+    // 清晰高对比度文字色
+    out property <color> text-primary: dark-mode ? #f8fafc : #0f172a;
+    out property <color> text-secondary: dark-mode ? #cbd5e1 : #334155;
+    out property <color> text-muted: dark-mode ? #94a3b8 : #475569;
 
-    // 风险等级语义色：绿(安全) / 黄(谨慎) / 红(活跃写入高危)
+    out property <color> accent: dark-mode ? #3b82f6 : #2563eb;
+    out property <color> accent-hover: dark-mode ? #2563eb : #1d4ed8;
+    out property <color> accent-soft: dark-mode ? #1d355e : #e6f0ff;
+
+    // 风险等级语义色：绿(安全) / 黄(谨慎) / 红(写入中高危)
     out property <color> safe-fg: dark-mode ? #34d399 : #047857;
-    out property <color> safe-bg: dark-mode ? #0f2e24 : #e6f7f0;
+    out property <color> safe-bg: dark-mode ? #103326 : #e3f7ee;
 
     out property <color> caution-fg: dark-mode ? #fbbf24 : #b45309;
-    out property <color> caution-bg: dark-mode ? #33250c : #fef5e0;
+    out property <color> caution-bg: dark-mode ? #38270c : #fef3d6;
 
     out property <color> danger-fg: dark-mode ? #f87171 : #b91c1c;
-    out property <color> danger-bg: dark-mode ? #3b1518 : #fdeaea;
+    out property <color> danger-bg: dark-mode ? #3f161b : #fde8e8;
     out property <color> danger-solid: #dc2626;
+
+    out property <color> toast-bg: dark-mode ? #243046 : #1e293b;
+    out property <color> toast-fg: #f8fafc;
+    out property <color> scrollbar-thumb: dark-mode ? #475878 : #94a3b8;
 }
 
 export struct DeviceItem {

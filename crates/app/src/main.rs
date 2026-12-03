@@ -13,11 +13,113 @@ slint::include_modules!();
 
 use controller::AppController;
 use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::window::Theme as WinitTheme;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, SharedString};
 use std::sync::Arc;
 use tray::TrayCommand;
 use unhold_core::model::ReleaseAction;
+
+/// 同步系统原生窗口标题栏主题（Windows 10/11 沉浸式深色标题栏与无缝配色 + Linux 窗口装饰）与 Slint 内置 Palette
+fn sync_native_window_theme(app: &AppWindow, dark: bool) {
+    app.invoke_apply_color_scheme(dark);
+    let winit_theme = if dark {
+        WinitTheme::Dark
+    } else {
+        WinitTheme::Light
+    };
+    app.window().with_winit_window(|win| {
+        win.set_theme(Some(winit_theme));
+        #[cfg(windows)]
+        apply_windows_titlebar_theme(win, dark);
+    });
+}
+
+#[cfg(windows)]
+fn apply_windows_titlebar_theme(win: &slint::winit_030::winit::window::Window, dark: bool) {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+    use windows::core::{s, w};
+    use windows::Win32::Foundation::{FreeLibrary, HWND, RECT};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER,
+    };
+
+    let hwnd = match win.window_handle() {
+        Ok(handle) => match handle.as_raw() {
+            RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as *mut c_void),
+            _ => return,
+        },
+        Err(_) => return,
+    };
+
+    type DwmSetWindowAttributeFn =
+        unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+
+    unsafe {
+        // 动态加载 dwmapi.dll，确保 Windows 7 上零静态导入风险
+        let Ok(dwmapi) = LoadLibraryW(w!("dwmapi.dll")) else {
+            return;
+        };
+        let Some(proc) = GetProcAddress(dwmapi, s!("DwmSetWindowAttribute")) else {
+            let _ = FreeLibrary(dwmapi);
+            return;
+        };
+        let set_attr: DwmSetWindowAttributeFn = std::mem::transmute(proc);
+
+        // 1. 切换沉浸式深/浅色标题栏文字与按钮颜色（Win10 20H1+/Win11 用 20，旧版 Win10 回退 19）
+        let dark_val: i32 = if dark { 1 } else { 0 };
+        let hr = set_attr(
+            hwnd,
+            20, // DWMWA_USE_IMMERSIVE_DARK_MODE
+            (&dark_val as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        if hr != 0 {
+            let _ = set_attr(
+                hwnd,
+                19, // DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 1809-1909)
+                (&dark_val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+
+        // 2. Windows 11 标题栏背景色与界面背景色无缝统一（COLORREF = 0x00BBGGRR）
+        // 深色 #0f141d -> 0x001d140f；浅色 #f3f6fa -> 0x00faf6f3
+        let caption_color: u32 = if dark { 0x001d140f } else { 0x00faf6f3 };
+        let hr_caption = set_attr(
+            hwnd,
+            35, // DWMWA_CAPTION_COLOR (Win11 22000+)
+            (&caption_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = FreeLibrary(dwmapi);
+
+        // 3. 立即刷新非客户区标题栏：Win11 设置 caption color 后仅需 FRAMECHANGED；Win10 通过 1px 复原触发重绘
+        if hr_caption == 0 {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        } else {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+                let _ = SetWindowPos(hwnd, None, 0, 0, w - 1, h, flags);
+                let _ = SetWindowPos(hwnd, None, 0, 0, w, h, flags);
+            }
+        }
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -61,7 +163,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .select();
 
     let app = AppWindow::new()?;
-    app.global::<Theme>().set_dark_mode(initial_settings.dark_mode);
+    #[cfg(windows)]
+    app.set_ui_font_family(SharedString::from("Microsoft YaHei"));
+    let initial_dark = initial_settings.dark_mode;
+    app.invoke_apply_color_scheme(initial_dark);
     app.set_auto_refresh(initial_settings.auto_refresh);
     app.set_probe_ms(initial_settings.probe_ms as i32);
     app.set_auto_start(system::is_autostart_enabled());
@@ -183,7 +288,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let c = Arc::clone(&ctrl);
-        app.on_dark_mode_changed(move |dark| c.set_dark_mode(dark));
+        let weak = app.as_weak();
+        app.on_dark_mode_changed(move |dark| {
+            c.set_dark_mode(dark);
+            if let Some(ui) = weak.upgrade() {
+                sync_native_window_theme(&ui, dark);
+            }
+        });
     }
     {
         let c = Arc::clone(&ctrl);
@@ -214,6 +325,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
                         let _ = ui.show();
+                        let dark = ui.global::<Theme>().get_dark_mode();
+                        sync_native_window_theme(&ui, dark);
                     }
                 });
             }
@@ -225,6 +338,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ui) = w.upgrade() {
                         ui.set_active_tab(1);
                         let _ = ui.show();
+                        let dark = ui.global::<Theme>().get_dark_mode();
+                        sync_native_window_theme(&ui, dark);
                     }
                 });
             }
@@ -236,6 +351,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ui) = w.upgrade() {
                         ui.set_active_tab(0);
                         let _ = ui.show();
+                        let dark = ui.global::<Theme>().get_dark_mode();
+                        sync_native_window_theme(&ui, dark);
                     }
                 });
                 ctrl_tray.eject_device(dev_id, false);
@@ -283,11 +400,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 首次拉取设备并展示主窗口
+    // 首次拉取设备并展示主窗口（show 后同步系统原生标题栏深/浅色）
     ctrl.refresh_devices();
     if !start_minimized {
         ctrl.set_window_visible(true);
         app.show()?;
+        sync_native_window_theme(&app, initial_dark);
     }
 
     slint::run_event_loop_until_quit()?;

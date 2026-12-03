@@ -385,13 +385,6 @@ impl AppController {
                         if count == 0 {
                             ui.set_show_device_locks(false);
                         }
-                        ui.set_status_is_error(false);
-                        let text = if count == 0 {
-                            "未检测到外置存储设备".to_string()
-                        } else {
-                            format!("已发现 {count} 个外置设备")
-                        };
-                        ui.set_status_banner(SharedString::from(text));
                     }
                 });
 
@@ -795,8 +788,10 @@ impl AppController {
                 ui.set_device_lock_summary(SharedString::from(summary));
                 ui.set_device_inaccessible_count(skipped);
                 if !silent {
-                    ui.set_status_is_error(false);
-                    ui.set_status_banner(SharedString::from("扫描完成"));
+                    ui.set_toast_visible(false);
+                    ui.set_toast_is_error(false);
+                    ui.set_toast_text(SharedString::from("扫描完成"));
+                    ui.set_toast_visible(true);
                 }
             }
         });
@@ -811,12 +806,15 @@ impl AppController {
 
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_file_has_scanned(true);
                 ui.set_file_lock_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
                 ui.set_file_lock_summary(SharedString::from(summary));
                 ui.set_file_inaccessible_count(skipped);
                 if !silent {
-                    ui.set_status_is_error(false);
-                    ui.set_status_banner(SharedString::from("扫描完成"));
+                    ui.set_toast_visible(false);
+                    ui.set_toast_is_error(false);
+                    ui.set_toast_text(SharedString::from("扫描完成"));
+                    ui.set_toast_visible(true);
                 }
             }
         });
@@ -839,8 +837,10 @@ impl AppController {
         let ui_weak = self.ui_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_status_is_error(is_error);
-                ui.set_status_banner(SharedString::from(text));
+                ui.set_toast_visible(false);
+                ui.set_toast_is_error(is_error);
+                ui.set_toast_text(SharedString::from(text));
+                ui.set_toast_visible(true);
             }
         });
     }
