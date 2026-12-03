@@ -86,6 +86,22 @@ pub fn supports_admin_relaunch() -> bool {
     }
 }
 
+/// 读取操作系统当前是否处于深色主题（用于「跟随系统」模式）
+pub fn is_system_dark_mode() -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::is_system_dark_mode()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::is_system_dark_mode()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use std::ffi::{c_void, OsStr};
@@ -97,8 +113,8 @@ mod windows_impl {
     };
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
-        REG_OPEN_CREATE_OPTIONS, REG_SZ,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+        REG_OPEN_CREATE_OPTIONS, REG_SZ, REG_VALUE_TYPE,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -246,6 +262,38 @@ mod windows_impl {
             Err("已取消管理员授权".into())
         }
     }
+
+    /// 读取 Windows 10/11 注册表 `AppsUseLightTheme`（0 = 深色，1 = 浅色；Win7 无此键返回浅色）
+    pub fn is_system_dark_mode() -> bool {
+        let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let name = wide("AppsUseLightTheme");
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut val: u32 = 1;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            let status = RegQueryValueExW(
+                hkey,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some((&mut val as *mut u32).cast()),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(hkey);
+            status == ERROR_SUCCESS && ty == REG_DWORD && val == 0
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -366,5 +414,32 @@ mod linux_impl {
         cmd.spawn()
             .map(|_| ())
             .map_err(|e| format!("调用 pkexec 提权失败: {e}"))
+    }
+
+    /// 通过 XDG Desktop Portal 读取桌面深色偏好（1 = prefer-dark），失败时回退检查 GTK_THEME
+    pub fn is_system_dark_mode() -> bool {
+        if let Ok(conn) = zbus::blocking::Connection::session() {
+            if let Ok(reply) = conn.call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.portal.Settings"),
+                "Read",
+                &("org.freedesktop.appearance", "color-scheme"),
+            ) {
+                if let Ok(outer) = reply.body().deserialize::<zbus::zvariant::OwnedValue>() {
+                    let value: &zbus::zvariant::Value<'_> = &outer;
+                    let inner = match value {
+                        zbus::zvariant::Value::Value(b) => b.as_ref(),
+                        other => other,
+                    };
+                    if let Ok(scheme) = u32::try_from(inner) {
+                        return scheme == 1;
+                    }
+                }
+            }
+        }
+        std::env::var("GTK_THEME")
+            .map(|v| v.to_ascii_lowercase().contains("dark"))
+            .unwrap_or(false)
     }
 }

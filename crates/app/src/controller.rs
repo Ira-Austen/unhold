@@ -1,4 +1,4 @@
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, ThemeMode};
 use crate::system;
 use crate::tray::TrayHandle;
 use crate::{AppWindow, DeviceItem, LockRow};
@@ -119,11 +119,19 @@ impl AppController {
         self.set_status(msg.into(), false);
     }
 
-    pub fn set_dark_mode(&self, dark: bool) {
+    pub fn set_theme_mode(&self, mode: ThemeMode) {
         if let Ok(mut cfg) = self.settings.lock() {
-            cfg.dark_mode = dark;
+            cfg.set_theme_mode(mode);
             cfg.save();
         }
+        self.set_status(format!("外观主题已切换为「{}」", mode.display_label()), false);
+    }
+
+    pub fn theme_mode(&self) -> ThemeMode {
+        self.settings
+            .lock()
+            .map(|cfg| cfg.effective_theme_mode())
+            .unwrap_or(ThemeMode::System)
     }
 
     pub fn set_probe_ms(&self, ms: u64) {

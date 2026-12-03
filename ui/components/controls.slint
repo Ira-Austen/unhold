@@ -139,3 +139,127 @@ export component StyledInput inherits Rectangle {
         }
     }
 }
+
+/// 自绘深浅双主题下拉选择框（支持向下/向上展开、点击外部或 Esc 自动收起、矢量箭头）
+export component StyledSelect inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current-index: 0;
+    in property <bool> open-upward: false;
+    callback selected(int);
+
+    width: 124px;
+    height: 32px;
+    border-radius: 7px;
+    background: trigger-ta.has-hover ? Theme.surface-alt : Theme.surface;
+    border-width: 1px;
+    border-color: trigger-ta.has-hover ? Theme.accent : Theme.border-strong;
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: space-between;
+
+        Text {
+            text: root.current-index >= 0 && root.current-index < root.options.length
+                ? root.options[root.current-index]
+                : "";
+            color: Theme.text-primary;
+            font-size: 13px;
+            font-weight: 400;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+
+        // 矢量向下箭头（比字符 ▾ 在软件渲染下更锐利）
+        Path {
+            width: 9px;
+            height: 6px;
+            y: 13px;
+            stroke: Theme.text-secondary;
+            stroke-width: 1.5px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 10;
+            viewbox-height: 6;
+            MoveTo { x: 1; y: 1; }
+            LineTo { x: 5; y: 5; }
+            LineTo { x: 9; y: 1; }
+        }
+    }
+
+    trigger-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            menu-popup.show();
+        }
+    }
+
+    menu-popup := PopupWindow {
+        x: 0px;
+        y: root.open-upward ? -(root.options.length * 32px + 12px) : (root.height + 4px);
+        width: root.width;
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            width: root.width;
+            border-radius: 8px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            drop-shadow-blur: 12px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: #00000033;
+
+            VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+
+                for opt[idx] in root.options : Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    background: idx == root.current-index
+                        ? Theme.accent-soft
+                        : (opt-ta.has-hover ? Theme.surface-alt : transparent);
+
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 9px;
+                        spacing: 6px;
+                        alignment: space-between;
+
+                        Text {
+                            text: opt;
+                            color: idx == root.current-index ? Theme.accent : Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: idx == root.current-index ? 700 : 400;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+
+                        if idx == root.current-index : Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            y: 12px;
+                            background: Theme.accent;
+                        }
+                    }
+
+                    opt-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (root.current-index != idx) {
+                                root.selected(idx);
+                            }
+                            menu-popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

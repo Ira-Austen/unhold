@@ -1,6 +1,6 @@
 import { Palette } from "std-widgets.slint";
 import { Theme, DeviceItem, LockRow } from "theme.slint";
-import { ActionButton, StyledInput, ToggleSwitch } from "components/controls.slint";
+import { ActionButton, StyledInput, StyledSelect, ToggleSwitch } from "components/controls.slint";
 import { DeviceCard } from "components/device_card.slint";
 import { LockTable } from "components/lock_table.slint";
 import { DangerDialog } from "components/danger_dialog.slint";
@@ -81,6 +81,7 @@ export component AppWindow inherits Window {
     in-out property <string> dialog-pending-path: "";
 
     // 设置项
+    in-out property <int> theme-mode: 0; // 0 = 跟随系统, 1 = 浅色, 2 = 深色
     in-out property <int> probe-ms: 500;
     in-out property <bool> auto-refresh: true;
     in-out property <bool> auto-start: false;
@@ -100,7 +101,7 @@ export component AppWindow inherits Window {
     callback tab-changed(int);
     callback device-locks-closed();
     callback auto-refresh-changed(bool);
-    callback dark-mode-changed(bool);
+    callback theme-mode-changed(int);
     callback probe-ms-changed(int);
     callback auto-start-changed(bool);
     callback start-as-admin-changed(bool);
@@ -472,12 +473,13 @@ export component AppWindow inherits Window {
                     spacing: 11px;
 
                     SettingRow {
-                        title: "深色外观";
-                        ToggleSwitch {
-                            checked <=> Theme.dark-mode;
-                            toggled(dark) => {
-                                Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
-                                root.dark-mode-changed(dark);
+                        title: "外观主题";
+                        StyledSelect {
+                            options: ["跟随系统", "浅色", "深色"];
+                            current-index: root.theme-mode;
+                            selected(idx) => {
+                                root.theme-mode = idx;
+                                root.theme-mode-changed(idx);
                             }
                         }
                     }
@@ -577,15 +579,13 @@ export component AppWindow inherits Window {
                     SettingRow {
                         title: "写入活动检测时长";
                         subtitle: "弹出遇阻时检测磁盘写入的时间窗口";
-                        HorizontalLayout {
-                            spacing: 6px;
-                            for ms in [300, 500, 800] : ActionButton {
-                                label: ms + " ms";
-                                primary: root.probe-ms == ms;
-                                clicked => {
-                                    root.probe-ms = ms;
-                                    root.probe-ms-changed(ms);
-                                }
+                        StyledSelect {
+                            options: ["300 ms", "500 ms", "800 ms"];
+                            current-index: root.probe-ms <= 350 ? 0 : (root.probe-ms >= 700 ? 2 : 1);
+                            open-upward: true;
+                            selected(idx) => {
+                                root.probe-ms = idx == 0 ? 300 : (idx == 2 ? 800 : 500);
+                                root.probe-ms-changed(root.probe-ms);
                             }
                         }
                     }

@@ -12,6 +12,7 @@ mod tray;
 slint::include_modules!();
 
 use controller::AppController;
+use settings::ThemeMode;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::window::Theme as WinitTheme;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
@@ -20,18 +21,40 @@ use std::sync::Arc;
 use tray::TrayCommand;
 use unhold_core::model::ReleaseAction;
 
-/// 同步系统原生窗口标题栏主题（Windows 10/11 沉浸式深色标题栏与无缝配色 + Linux 窗口装饰）与 Slint 内置 Palette
-fn sync_native_window_theme(app: &AppWindow, dark: bool) {
-    app.invoke_apply_color_scheme(dark);
-    let winit_theme = if dark {
-        WinitTheme::Dark
-    } else {
-        WinitTheme::Light
+/// 计算目标主题模式对应的实际深/浅色
+fn resolve_effective_dark(mode: ThemeMode, system_hint: Option<bool>) -> bool {
+    match mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => system_hint.unwrap_or_else(system::is_system_dark_mode),
+    }
+}
+
+/// 同步系统原生窗口标题栏主题（跟随系统 / 浅色 / 深色）与 Slint 内置 Palette
+fn sync_native_window_theme(app: &AppWindow, mode: ThemeMode, system_hint: Option<bool>) {
+    let mut resolved_hint = system_hint;
+    if mode == ThemeMode::System && resolved_hint.is_none() {
+        let _ = app.window().with_winit_window(|win| {
+            // 先解除强制覆盖，确保 winit 能读到最新系统主题并继续推送 ThemeChanged
+            win.set_theme(None);
+            if let Some(t) = win.theme() {
+                resolved_hint = Some(t == WinitTheme::Dark);
+            }
+        });
+    }
+
+    let effective_dark = resolve_effective_dark(mode, resolved_hint);
+    app.invoke_apply_color_scheme(effective_dark);
+
+    let winit_override = match mode {
+        ThemeMode::System => None,
+        ThemeMode::Light => Some(WinitTheme::Light),
+        ThemeMode::Dark => Some(WinitTheme::Dark),
     };
-    app.window().with_winit_window(|win| {
-        win.set_theme(Some(winit_theme));
+    let _ = app.window().with_winit_window(|win| {
+        win.set_theme(winit_override);
         #[cfg(windows)]
-        apply_windows_titlebar_theme(win, dark);
+        apply_windows_titlebar_theme(win, effective_dark);
     });
 }
 
@@ -165,8 +188,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = AppWindow::new()?;
     #[cfg(windows)]
     app.set_ui_font_family(SharedString::from("Microsoft YaHei"));
-    let initial_dark = initial_settings.dark_mode;
-    app.invoke_apply_color_scheme(initial_dark);
+    let initial_theme_mode = initial_settings.effective_theme_mode();
+    app.set_theme_mode(initial_theme_mode.to_ui_index());
+    app.invoke_apply_color_scheme(resolve_effective_dark(initial_theme_mode, None));
     app.set_auto_refresh(initial_settings.auto_refresh);
     app.set_probe_ms(initial_settings.probe_ms as i32);
     app.set_auto_start(system::is_autostart_enabled());
@@ -177,10 +201,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ctrl = AppController::new(app.as_weak(), initial_settings);
 
-    // 绑定窗口原生文件拖放事件
+    // 绑定窗口原生文件拖放事件与系统深/浅色实时跟随事件
     {
         let weak = app.as_weak();
-        let ctrl_drop = Arc::clone(&ctrl);
+        let ctrl_win = Arc::clone(&ctrl);
         app.window().on_winit_window_event(move |_window, event| {
             match event {
                 WindowEvent::HoveredFile(_) => {
@@ -201,8 +225,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ui.set_file_dragging_over(false);
                         ui.set_target_file_path(SharedString::from(&path_str));
                     }
-                    ctrl_drop.set_active_tab(1);
-                    ctrl_drop.scan_file_path(path_str);
+                    ctrl_win.set_active_tab(1);
+                    ctrl_win.scan_file_path(path_str);
+                }
+                WindowEvent::ThemeChanged(new_theme) => {
+                    if ctrl_win.theme_mode() == ThemeMode::System {
+                        let is_dark = *new_theme == WinitTheme::Dark;
+                        let w = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = w.upgrade() {
+                                sync_native_window_theme(&ui, ThemeMode::System, Some(is_dark));
+                            }
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -289,10 +324,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let c = Arc::clone(&ctrl);
         let weak = app.as_weak();
-        app.on_dark_mode_changed(move |dark| {
-            c.set_dark_mode(dark);
+        app.on_theme_mode_changed(move |idx| {
+            let mode = ThemeMode::from_ui_index(idx);
+            c.set_theme_mode(mode);
             if let Some(ui) = weak.upgrade() {
-                sync_native_window_theme(&ui, dark);
+                sync_native_window_theme(&ui, mode, None);
             }
         });
     }
@@ -325,8 +361,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
                         let _ = ui.show();
-                        let dark = ui.global::<Theme>().get_dark_mode();
-                        sync_native_window_theme(&ui, dark);
+                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
+                        sync_native_window_theme(&ui, mode, None);
                     }
                 });
             }
@@ -338,8 +374,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ui) = w.upgrade() {
                         ui.set_active_tab(1);
                         let _ = ui.show();
-                        let dark = ui.global::<Theme>().get_dark_mode();
-                        sync_native_window_theme(&ui, dark);
+                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
+                        sync_native_window_theme(&ui, mode, None);
                     }
                 });
             }
@@ -351,8 +387,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ui) = w.upgrade() {
                         ui.set_active_tab(0);
                         let _ = ui.show();
-                        let dark = ui.global::<Theme>().get_dark_mode();
-                        sync_native_window_theme(&ui, dark);
+                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
+                        sync_native_window_theme(&ui, mode, None);
                     }
                 });
                 ctrl_tray.eject_device(dev_id, false);
@@ -380,6 +416,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
                         let _ = ui.show();
+                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
+                        sync_native_window_theme(&ui, mode, None);
                     }
                 });
             },
@@ -405,7 +443,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !start_minimized {
         ctrl.set_window_visible(true);
         app.show()?;
-        sync_native_window_theme(&app, initial_dark);
+        sync_native_window_theme(&app, initial_theme_mode, None);
     }
 
     slint::run_event_loop_until_quit()?;
