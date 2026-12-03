@@ -1,0 +1,24 @@
+# 龙芯旧世界 (LoongArch64 ABI 1.0) 专属绿色便携构建镜像参考
+# 适用目标：存量龙芯 3A5000 + 统信 UOS V20 旧世界 / 银河麒麟 V10 旧世界（glibc 2.28 / 内核 4.19）
+#
+# 说明：
+# 上游官方 Rust (loongarch64-unknown-linux-gnu) 仅生成龙芯新世界 (ABI 2.0) 二进制。
+# 旧世界 (ABI 1.0) 需使用龙芯官方维护的旧世界工具链或 Loongnix 20 基础镜像在龙芯旧世界容器/真机中构建。
+# unhold-core 与 unhold-app 已开启 RUST_FONTCONFIG_DLOPEN=1 且纯 Rust 实现 D-Bus/托盘/软渲染，
+# 零外部 C 库链接依赖，在旧世界环境中可直接执行本 Dockerfile 或直接运行 build-portable.sh。
+
+ARG BASE_IMAGE=cr.loongnix.cn/library/debian:buster
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV RUST_FONTCONFIG_DLOPEN=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl build-essential pkg-config file \
+    && rm -rf /var/lib/apt/lists/*
+
+# 安装龙芯旧世界适配版 Rust 工具链（或挂载宿主机已安装好的旧世界 rustc/cargo）
+# 参考龙芯开源社区旧世界 Rust 发布页，亦可在龙芯旧世界宿主机直接执行：
+#   RUST_FONTCONFIG_DLOPEN=1 bash packaging/linux/build-portable.sh 0.1.0 --arch-label loongarch64-oldworld
+WORKDIR /workspace
+CMD ["bash", "packaging/linux/build-portable.sh", "0.1.0", "--arch-label", "loongarch64-oldworld"]

@@ -39,6 +39,17 @@ cargo run -p unhold-cli -- scan <路径或盘符>
 cargo run -p unhold-app
 ```
 
+## 多架构构建与发布矩阵
+
+| 目标平台 | 架构 / 兼容说明 | CI/CD 自动化 |
+| :--- | :--- | :--- |
+| Windows 7 SP1 / 10 / 11 | `x86_64`（静态 CRT + `YY-Thunks`） | 自动测试并构建 `unhold-windows-x64.exe` |
+| Windows 7 SP1 / 10 | `i686` 32 位（静态 CRT + `YY-Thunks`） | 自动构建 `unhold-windows-x86.exe` |
+| 统信 UOS / 银河麒麟 / 主流 Linux | `x86_64`（`glibc 2.28` + `dlopen` fontconfig 零 C 链接依赖） | 自动测试并构建 `unhold-vX.Y-linux-x86_64.tar.gz` |
+| 飞腾 / 鲲鹏（UOS / 银河麒麟） | `aarch64`（`glibc 2.28` + `dlopen` fontconfig） | 自动交叉构建 `unhold-vX.Y-linux-aarch64.tar.gz` |
+| 龙芯新世界（3A6000 / openKylin / 新版 UOS 与麒麟） | `loongarch64`（ABI 2.0，纯 Rust 零外部 C 库链接） | 自动交叉构建 `unhold-vX.Y-linux-loongarch64.tar.gz` |
+| 龙芯旧世界（存量 3A5000 / UOS V20 / 麒麟 V10 旧世界） | `loongarch64-oldworld`（ABI 1.0） | 提供专属 [Dockerfile.loongarch64-oldworld](packaging/linux/Dockerfile.loongarch64-oldworld) |
+
 ## 开源协议
 
 本项目基于 [GNU General Public License v3.0 (GPLv3)](LICENSE) 开源。

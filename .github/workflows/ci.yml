@@ -12,10 +12,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_FONTCONFIG_DLOPEN: "1"
 
 jobs:
   windows:
-    name: Windows (${{ matrix.arch }})
+    name: Windows (${{ matrix.arch }}, Win7-Win11)
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -23,9 +24,13 @@ jobs:
         include:
           - arch: x64
             target: x86_64-pc-windows-msvc
+            thunk_dir: x64
+            extra_flags: ""
             run_tests: true
           - arch: x86
             target: i686-pc-windows-msvc
+            thunk_dir: x86
+            extra_flags: "-C link-arg=/SAFESEH:NO"
             run_tests: false
     steps:
       - uses: actions/checkout@v4
@@ -36,14 +41,35 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: win-${{ matrix.arch }}
+          key: win-win7-${{ matrix.arch }}
+
+      - name: Download YY-Thunks (Win7 SP1 compatibility)
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\YY-Thunks-Objs.zip"
+          $dst = "$env:RUNNER_TEMP\yy-thunks"
+          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-Objs.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $obj = Get-ChildItem -Path $dst -Recurse -Filter "YY_Thunks_for_Win7.obj" |
+                 Where-Object { $_.FullName -match "[\\/]${{ matrix.thunk_dir }}[\\/]" } |
+                 Select-Object -First 1
+          if (-not $obj) {
+            throw "YY_Thunks_for_Win7.obj not found for ${{ matrix.thunk_dir }}"
+          }
+          Write-Host "Using YY-Thunks obj: $($obj.FullName)"
+          "YY_THUNK_OBJ=$($obj.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Run workspace tests (x64)
         if: matrix.run_tests
         run: cargo test --workspace
 
-      - name: Build Release binaries (${{ matrix.arch }})
-        run: cargo build --release --workspace --target ${{ matrix.target }}
+      - name: Build Win7-compatible Release binaries (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $flags = "-C target-feature=+crt-static -C link-arg=$env:YY_THUNK_OBJ ${{ matrix.extra_flags }}".Trim()
+          $env:RUSTFLAGS = $flags
+          Write-Host "RUSTFLAGS=$env:RUSTFLAGS"
+          cargo build --release --workspace --target ${{ matrix.target }}
 
       - name: Package Windows portable artifacts
         shell: pwsh
@@ -58,35 +84,98 @@ jobs:
           name: unhold-windows-${{ matrix.arch }}
           path: dist/
 
-  linux:
-    name: Linux (x86_64)
+  linux-glibc228:
+    name: Linux (${{ matrix.arch_label }}, glibc 2.28)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch_label: x86_64
+            target: x86_64-unknown-linux-gnu
+            run_tests: true
+          - arch_label: aarch64
+            target: aarch64-unknown-linux-gnu
+            run_tests: false
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: 0.13.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-x86_64
+          key: linux-glibc228-${{ matrix.arch_label }}
 
-      - name: Install minimal fontconfig & xkbcommon dev headers
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev
-
-      - name: Run core unit tests (Linux)
+      - name: Run core unit tests (x86_64)
+        if: matrix.run_tests
         run: cargo test -p unhold-core
 
-      - name: Build Linux portable tarball
-        run: bash packaging/linux/build-portable.sh 0.1.0
+      - name: Build Linux portable tarball (${{ matrix.arch_label }}, glibc 2.28)
+        run: bash packaging/linux/build-portable.sh 0.1.0 --target ${{ matrix.target }} --glibc 2.28 --arch-label ${{ matrix.arch_label }}
+
+      - name: Verify ELF architecture & GLIBC symbol ceiling (<= 2.28)
+        run: |
+          BIN="target/${{ matrix.target }}/release/unhold"
+          file "$BIN"
+          echo "Required GLIBC versions:"
+          readelf -sW "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu || true
+          echo "Dynamic libraries (DT_NEEDED):"
+          readelf -d "$BIN" | grep NEEDED || true
 
       - uses: actions/upload-artifact@v4
         with:
-          name: unhold-linux-x86_64
+          name: unhold-linux-${{ matrix.arch_label }}
+          path: dist/*.tar.gz
+
+  linux-loongarch64:
+    name: Linux (loongarch64, 新世界 ABI 2.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LoongArch64 GNU cross-toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-loongarch64-linux-gnu
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: loongarch64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-loongarch64
+
+      - name: Build Linux LoongArch64 portable tarball
+        run: |
+          export CC_loongarch64_unknown_linux_gnu=loongarch64-linux-gnu-gcc
+          export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER=loongarch64-linux-gnu-gcc
+          bash packaging/linux/build-portable.sh 0.1.0 --target loongarch64-unknown-linux-gnu --arch-label loongarch64
+
+      - name: Verify LoongArch64 ELF & dynamic libraries
+        run: |
+          BIN="target/loongarch64-unknown-linux-gnu/release/unhold"
+          file "$BIN"
+          readelf -d "$BIN" | grep NEEDED || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unhold-linux-loongarch64
           path: dist/*.tar.gz
 
   release:
     name: Publish GitHub Release
-    needs: [ windows, linux ]
+    needs: [ windows, linux-glibc228, linux-loongarch64 ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

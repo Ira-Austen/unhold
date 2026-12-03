@@ -1,26 +1,79 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# 用法:
+#   bash packaging/linux/build-portable.sh [VERSION] [--target <TRIPLE>] [--arch-label <LABEL>] [--glibc <VER>]
+# 示例:
+#   bash packaging/linux/build-portable.sh 0.1.0 --target x86_64-unknown-linux-gnu --glibc 2.28 --arch-label x86_64
+#   bash packaging/linux/build-portable.sh 0.1.0 --target aarch64-unknown-linux-gnu --glibc 2.28 --arch-label aarch64
+#   bash packaging/linux/build-portable.sh 0.1.0 --target loongarch64-unknown-linux-gnu --arch-label loongarch64
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-ARCH="$(uname -m)"
-VERSION="${1:-0.1.0}"
-STAGE_DIR="$REPO_ROOT/dist/unhold-v${VERSION}-linux-${ARCH}"
+
+VERSION="0.1.0"
+TARGET=""
+ARCH_LABEL="$(uname -m)"
+GLIBC_VER=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target)
+            TARGET="$2"
+            shift 2
+            ;;
+        --arch-label)
+            ARCH_LABEL="$2"
+            shift 2
+            ;;
+        --glibc)
+            GLIBC_VER="$2"
+            shift 2
+            ;;
+        *)
+            VERSION="$1"
+            shift
+            ;;
+    esac
+done
+
+# 启用 fontconfig 运行时 dlopen，实现 Linux 交叉编译零外部 C 库链接依赖
+export RUST_FONTCONFIG_DLOPEN=1
 
 cd "$REPO_ROOT"
-cargo build --release -p unhold-app -p unhold-cli
+
+if [[ -n "$TARGET" ]]; then
+    if [[ -n "$GLIBC_VER" ]]; then
+        cargo zigbuild --release --target "${TARGET}.${GLIBC_VER}" -p unhold-app -p unhold-cli
+    else
+        cargo build --release --target "$TARGET" -p unhold-app -p unhold-cli
+    fi
+    BIN_DIR="$REPO_ROOT/target/${TARGET}/release"
+else
+    cargo build --release -p unhold-app -p unhold-cli
+    BIN_DIR="$REPO_ROOT/target/release"
+fi
+
+STAGE_NAME="unhold-v${VERSION}-linux-${ARCH_LABEL}"
+STAGE_DIR="$REPO_ROOT/dist/${STAGE_NAME}"
 
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/bin"
 
-cp target/release/unhold "$STAGE_DIR/bin/unhold"
-cp target/release/unhold-cli "$STAGE_DIR/bin/unhold-cli"
+cp "$BIN_DIR/unhold" "$STAGE_DIR/bin/unhold"
+cp "$BIN_DIR/unhold-cli" "$STAGE_DIR/bin/unhold-cli"
 cp packaging/linux/run.sh "$STAGE_DIR/run.sh"
 cp packaging/linux/install-user.sh "$STAGE_DIR/install-user.sh"
 cp packaging/linux/uninstall-user.sh "$STAGE_DIR/uninstall-user.sh"
 cp assets/icon.svg "$STAGE_DIR/icon.svg"
 cp LICENSE README.md "$STAGE_DIR/"
-chmod +x "$STAGE_DIR/run.sh" "$STAGE_DIR/install-user.sh" "$STAGE_DIR/uninstall-user.sh"
+chmod +x "$STAGE_DIR/bin/unhold" "$STAGE_DIR/bin/unhold-cli" \
+         "$STAGE_DIR/run.sh" "$STAGE_DIR/install-user.sh" "$STAGE_DIR/uninstall-user.sh"
 
-tar -C "$REPO_ROOT/dist" -czf "$REPO_ROOT/dist/unhold-v${VERSION}-linux-${ARCH}.tar.gz" "unhold-v${VERSION}-linux-${ARCH}"
-echo "绿色便携包构建完成: $REPO_ROOT/dist/unhold-v${VERSION}-linux-${ARCH}.tar.gz"
+mkdir -p "$REPO_ROOT/dist"
+tar -C "$REPO_ROOT/dist" -czf "$REPO_ROOT/dist/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+
+echo "=== 构建校验 (${ARCH_LABEL}) ==="
+file "$STAGE_DIR/bin/unhold" "$STAGE_DIR/bin/unhold-cli" || true
+ls -lh "$STAGE_DIR/bin/unhold" "$STAGE_DIR/bin/unhold-cli" "$REPO_ROOT/dist/${STAGE_NAME}.tar.gz"
+echo "绿色便携包构建完成: $REPO_ROOT/dist/${STAGE_NAME}.tar.gz"
