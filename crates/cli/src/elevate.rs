@@ -93,11 +93,13 @@ fn run_elevated_windows(exe: &PathBuf, args: &[String]) -> Result<String, Unhold
     }
 
     let mut exit_code = 1u32;
-    if !sei.hProcess.is_invalid() && !sei.hProcess.0.is_null() {
+    // 复制到本地变量，避免 32 位 (i686) 下 packed SHELLEXECUTEINFOW 字段未对齐引用 (E0793)
+    let h_proc = sei.hProcess;
+    if !h_proc.is_invalid() && !h_proc.0.is_null() {
         unsafe {
-            let _ = WaitForSingleObject(sei.hProcess, INFINITE);
-            let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
-            let _ = CloseHandle(sei.hProcess);
+            let _ = WaitForSingleObject(h_proc, INFINITE);
+            let _ = GetExitCodeProcess(h_proc, &mut exit_code);
+            let _ = CloseHandle(h_proc);
         }
     }
 

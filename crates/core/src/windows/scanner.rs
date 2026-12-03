@@ -46,6 +46,7 @@ use windows::Win32::System::Threading::{
 
 const SYSTEM_EXTENDED_HANDLE_INFORMATION: i32 = 64;
 const PROCESS_BASIC_INFORMATION_CLASS: i32 = 0;
+#[cfg(target_pointer_width = "64")]
 const PROCESS_WOW64_INFORMATION_CLASS: i32 = 26;
 const OBJECT_NAME_INFORMATION_CLASS: i32 = 1;
 const STATUS_ACCESS_DENIED_RAW: i32 = 0xC000_0022_u32 as i32;
@@ -82,6 +83,7 @@ struct UnicodeStringNative {
     buffer: usize,
 }
 
+#[cfg(target_pointer_width = "64")]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct UnicodeString32 {
