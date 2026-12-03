@@ -1,4 +1,5 @@
 use crate::settings::AppSettings;
+use crate::system;
 use crate::tray::TrayHandle;
 use crate::{AppWindow, DeviceItem, LockRow};
 use slint::{ModelRc, SharedString, VecModel, Weak};
@@ -11,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 use unhold_core::model::{
-    format_bytes, format_rate, IoProbeSample, LockEntry, LockTarget, ReleaseAction,
+    format_bytes, format_rate, AccessMode, IoProbeSample, LockEntry, LockTarget, ReleaseAction,
     RemovableDevice, RiskLevel, ScanResult, UnholdError,
 };
 use unhold_core::risk::{assess_entry_risk, build_process_tree, is_explorer_process};
@@ -111,9 +112,9 @@ impl AppController {
             cfg.save();
         }
         let msg = if enabled {
-            "已开启前台实时刷新（隐藏至托盘后自动休眠）"
+            "已开启实时刷新"
         } else {
-            "已关闭自动刷新，可随时手动点击扫描"
+            "已关闭实时刷新"
         };
         self.set_status(msg.into(), false);
     }
@@ -131,7 +132,78 @@ impl AppController {
             cfg.probe_ms = clamped;
             cfg.save();
         }
-        self.set_status(format!("已将安全弹出写流量探测时长设为 {clamped} ms"), false);
+        self.set_status(format!("写入检测时长已设为 {clamped} ms"), false);
+    }
+
+    pub fn set_auto_start(&self, enabled: bool) {
+        match system::set_autostart(enabled) {
+            Ok(()) => {
+                self.set_status(
+                    if enabled {
+                        "已开启开机自动启动"
+                    } else {
+                        "已关闭开机自动启动"
+                    }
+                    .into(),
+                    false,
+                );
+            }
+            Err(err) => {
+                // 回滚 UI 开关状态以与系统实际状态一致
+                let actual = system::is_autostart_enabled();
+                let ui_weak = self.ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_auto_start(actual);
+                    }
+                });
+                self.set_status(format!("开机自启设置失败：{err}"), true);
+            }
+        }
+    }
+
+    pub fn set_start_as_admin(&self, enabled: bool) {
+        if let Ok(mut cfg) = self.settings.lock() {
+            cfg.start_as_admin = enabled;
+            cfg.save();
+        }
+        let msg = if enabled {
+            if system::is_elevated() {
+                "已开启默认管理员身份启动"
+            } else {
+                "已开启默认管理员启动（可点击「立即提权重启」马上生效）"
+            }
+        } else {
+            "已关闭默认管理员身份启动"
+        };
+        self.set_status(msg.into(), false);
+    }
+
+    pub fn relaunch_as_admin(self: &Arc<Self>) {
+        if system::is_elevated() {
+            self.set_status("当前已以管理员身份运行".into(), false);
+            return;
+        }
+        let ctrl = Arc::clone(self);
+        thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            ctrl.set_status("请在系统弹出的窗口中输入管理员密码...".into(), false);
+
+            match system::relaunch_as_admin(false) {
+                Ok(()) => {
+                    // Windows 下 ShellExecuteW("runas") 返回成功即表示用户已点“是”且新进程已启动；
+                    // Linux 下由新进程通过 UNHOLD_REPLACE_SOCK 通知旧实例退出，避免取消密码框后窗口消失
+                    #[cfg(windows)]
+                    {
+                        ctrl.set_window_visible(false);
+                        let _ = slint::quit_event_loop();
+                    }
+                }
+                Err(err) => {
+                    ctrl.set_status(err, true);
+                }
+            }
+        });
     }
 
     pub fn mark_device_locks_closed(&self) {
@@ -314,9 +386,12 @@ impl AppController {
                             ui.set_show_device_locks(false);
                         }
                         ui.set_status_is_error(false);
-                        ui.set_status_banner(SharedString::from(format!(
-                            "已刷新外置设备：当前发现 {count} 个设备 · 前台实时监测已就绪"
-                        )));
+                        let text = if count == 0 {
+                            "未检测到外置存储设备".to_string()
+                        } else {
+                            format!("已发现 {count} 个外置设备")
+                        };
+                        ui.set_status_banner(SharedString::from(text));
                     }
                 });
 
@@ -707,7 +782,7 @@ impl AppController {
     fn apply_device_scan(&self, device_id: &str, scan: ScanResult, silent: bool) {
         self.cache_entries(&scan.entries);
         let rows = scan_to_lock_rows(&scan);
-        let summary = unhold_core::format_scan_summary(&scan);
+        let summary = format_ui_scan_summary(&scan);
         let skipped = scan.inaccessible_process_count as i32;
         let dev_id = device_id.to_string();
         let ui_weak = self.ui_weak.clone();
@@ -721,7 +796,7 @@ impl AppController {
                 ui.set_device_inaccessible_count(skipped);
                 if !silent {
                     ui.set_status_is_error(false);
-                    ui.set_status_banner(SharedString::from("设备占用扫描完成（已开启前台实时刷新）"));
+                    ui.set_status_banner(SharedString::from("扫描完成"));
                 }
             }
         });
@@ -730,7 +805,7 @@ impl AppController {
     fn apply_file_scan(&self, scan: ScanResult, silent: bool) {
         self.cache_entries(&scan.entries);
         let rows = scan_to_lock_rows(&scan);
-        let summary = unhold_core::format_scan_summary(&scan);
+        let summary = format_ui_scan_summary(&scan);
         let skipped = scan.inaccessible_process_count as i32;
         let ui_weak = self.ui_weak.clone();
 
@@ -741,7 +816,7 @@ impl AppController {
                 ui.set_file_inaccessible_count(skipped);
                 if !silent {
                     ui.set_status_is_error(false);
-                    ui.set_status_banner(SharedString::from("文件占用扫描完成（已开启前台实时刷新）"));
+                    ui.set_status_banner(SharedString::from("扫描完成"));
                 }
             }
         });
@@ -815,6 +890,42 @@ fn device_to_ui(d: &RemovableDevice, probe: Option<IoProbeSample>, busy: bool) -
     }
 }
 
+fn format_ui_scan_summary(scan: &ScanResult) -> String {
+    if scan.entries.is_empty() {
+        if scan.has_active_write() {
+            format!("检测到磁盘写入 {}", format_rate(scan.device_write_bps))
+        } else {
+            "当前无进程占用".into()
+        }
+    } else if scan.has_active_write() {
+        format!(
+            "{} 个进程占用 · 正在写入 {}",
+            scan.entries.len(),
+            format_rate(scan.device_write_bps)
+        )
+    } else {
+        format!("{} 个进程占用", scan.entries.len())
+    }
+}
+
+fn short_access_label(mode: AccessMode) -> &'static str {
+    match mode {
+        AccessMode::WorkingDir => "目录停留",
+        AccessMode::ReadOnly => "只读",
+        AccessMode::MemoryMapped => "内存映射",
+        AccessMode::Write => "写入",
+        AccessMode::Unknown => "占用",
+    }
+}
+
+fn short_risk_label(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::Safe => "安全",
+        RiskLevel::Caution => "谨慎",
+        RiskLevel::ActiveWrite => "写入中",
+    }
+}
+
 fn scan_to_lock_rows(scan: &ScanResult) -> Vec<LockRow> {
     build_process_tree(&scan.entries)
         .into_iter()
@@ -845,9 +956,9 @@ fn scan_to_lock_rows(scan: &ScanResult) -> Vec<LockRow> {
                 ),
                 depth: row.depth as i32,
                 name: SharedString::from(&e.name),
-                access_label: SharedString::from(e.access_mode.label_zh()),
+                access_label: SharedString::from(short_access_label(e.access_mode)),
                 risk_level,
-                risk_label: SharedString::from(e.risk.label_zh()),
+                risk_label: SharedString::from(short_risk_label(e.risk)),
                 write_rate_text: SharedString::from(rate_text),
                 sample_path: SharedString::from(sample),
                 is_explorer: is_explorer_process(&e.name),

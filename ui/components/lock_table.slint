@@ -6,6 +6,7 @@ export component LockTable inherits Rectangle {
     in property <[LockRow]> rows;
     in property <string> summary-text;
     in property <int> inaccessible-count: 0;
+    in property <bool> is-elevated: false;
 
     callback release-window(int);
     callback release-graceful(int);
@@ -35,20 +36,21 @@ export component LockTable inherits Rectangle {
                 horizontal-stretch: 1;
             }
 
-            if inaccessible-count > 0 : ActionButton {
-                label: "管理员深度扫描 (" + inaccessible-count + " 个已跳过)";
+            if inaccessible-count > 0 && !is-elevated : ActionButton {
+                label: "提权深度扫描";
                 clicked => { root.deep-scan-clicked(); }
             }
         }
 
         if rows.length == 0 : Rectangle {
-            min-height: 76px;
+            min-height: 72px;
+            vertical-stretch: 1;
             border-radius: 8px;
             background: Theme.surface-alt;
             Text {
-                text: inaccessible-count > 0
-                    ? "当前用户下无占用进程，但存在系统高权限进程未扫描；可等待数秒重试或点击右上角深度扫描。"
-                    : "未检测到正在占用目标的进程。";
+                text: inaccessible-count > 0 && !is-elevated
+                    ? "暂未发现占用进程（可能存在系统级进程，可点击右上角提权深度扫描）"
+                    : "当前无进程占用";
                 color: Theme.text-secondary;
                 font-size: 12px;
                 horizontal-alignment: center;
@@ -58,7 +60,7 @@ export component LockTable inherits Rectangle {
         }
 
         if rows.length > 0 : ScrollView {
-            min-height: 140px;
+            min-height: 120px;
             vertical-stretch: 1;
 
             VerticalLayout {
@@ -67,11 +69,11 @@ export component LockTable inherits Rectangle {
                     border-radius: 8px;
                     background: Theme.surface-alt;
                     border-width: 1px;
-                    border-color: row.risk-level == 2 ? Theme.danger-fg : Theme.border;
+                    border-color: row.risk-level == 2 ? Theme.danger-fg : transparent;
 
                     HorizontalLayout {
                         padding: 8px;
-                        padding-left: 8px + min(row.depth, 4) * 14px;
+                        padding-left: 10px + min(row.depth, 4) * 14px;
                         spacing: 8px;
                         alignment: space-between;
 
@@ -103,18 +105,20 @@ export component LockTable inherits Rectangle {
                                 }
 
                                 Text {
-                                    text: (row.depth > 0 ? "└ " : "") + row.name + " (PID " + row.pid + ")";
+                                    text: (row.depth > 0 ? "└ " : "") + row.name;
                                     color: Theme.text-primary;
-                                    font-size: 12px;
+                                    font-size: 12.5px;
                                     font-weight: 600;
                                     vertical-alignment: center;
                                 }
 
                                 Text {
-                                    text: row.access-label + (row.write-rate-text != "" ? " · " + row.write-rate-text : "");
+                                    text: "PID " + row.pid + " · " + row.access-label
+                                        + (row.write-rate-text != "" ? " · " + row.write-rate-text : "");
                                     color: row.risk-level == 2 ? Theme.danger-fg : Theme.text-secondary;
                                     font-size: 11px;
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
 
@@ -127,11 +131,11 @@ export component LockTable inherits Rectangle {
                         }
 
                         HorizontalLayout {
-                            spacing: 6px;
+                            spacing: 5px;
                             alignment: end;
 
                             if row.is-explorer : ActionButton {
-                                label: "仅关窗口";
+                                label: "关闭窗口";
                                 primary: true;
                                 enabled: row.risk-level < 2;
                                 clicked => { root.release-window(row.pid); }
@@ -144,7 +148,7 @@ export component LockTable inherits Rectangle {
                             }
 
                             if row.has-handles && row.risk-level == 0 : ActionButton {
-                                label: "仅断句柄";
+                                label: "断开句柄";
                                 enabled: row.risk-level < 2;
                                 clicked => { root.release-handle(row.pid); }
                             }

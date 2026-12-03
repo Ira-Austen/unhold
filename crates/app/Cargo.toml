@@ -27,7 +27,9 @@ winresource.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -35,6 +37,7 @@ windows = { workspace = true, features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni.workspace = true
+libc.workspace = true
 zbus.workspace = true
 # 启用 fontique 的 fontconfig-dlopen 特性，在 Linux 下动态加载 libfontconfig，实现跨架构交叉编译零外部 C 库链接依赖
 fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }

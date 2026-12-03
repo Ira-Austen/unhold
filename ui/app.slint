@@ -6,19 +6,48 @@ import { DangerDialog } from "components/danger_dialog.slint";
 
 export { Theme, DeviceItem, LockRow }
 
+component SettingRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle: "";
+    alignment: space-between;
+    spacing: 12px;
+
+    VerticalLayout {
+        spacing: 2px;
+        horizontal-stretch: 1;
+        alignment: center;
+        Text {
+            text: root.title;
+            color: Theme.text-primary;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        if root.subtitle != "" : Text {
+            text: root.subtitle;
+            color: Theme.text-secondary;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+
+    @children
+}
+
 export component AppWindow inherits Window {
-    title: "unhold（松手）— 外置存储安全弹出与文件解锁";
-    preferred-width: 680px;
-    preferred-height: 460px;
-    min-width: 620px;
-    min-height: 420px;
+    title: "unhold（松手）";
+    preferred-width: 700px;
+    preferred-height: 480px;
+    min-width: 640px;
+    min-height: 430px;
     background: Theme.bg;
 
-    // 视图状态
+    // 视图与权限状态
     in-out property <int> active-tab: 0; // 0 = 外置设备, 1 = 文件解锁, 2 = 设置
-    in-out property <string> status-banner: "就绪 · 后台热插拔监听已启用（零轮询）";
+    in-out property <string> status-banner: "就绪";
     in-out property <bool> status-is-error: false;
     in-out property <bool> show-wow64-warning: false;
+    in-out property <bool> is-elevated: false;
+    in-out property <bool> can-relaunch-admin: true;
 
     // 外置设备数据
     in-out property <[DeviceItem]> devices;
@@ -32,7 +61,7 @@ export component AppWindow inherits Window {
     in-out property <string> target-file-path: "";
     in-out property <bool> file-dragging-over: false;
     in-out property <[LockRow]> file-lock-rows;
-    in-out property <string> file-lock-summary: "将无法删除的文件或文件夹拖入此处，或粘贴路径后点击扫描";
+    in-out property <string> file-lock-summary: "拖入文件或文件夹即可查看占用";
     in-out property <int> file-inaccessible-count: 0;
 
     // 高危拦截 / 强杀 / 永久删除确认弹窗
@@ -46,8 +75,10 @@ export component AppWindow inherits Window {
     // 设置项
     in-out property <int> probe-ms: 500;
     in-out property <bool> auto-refresh: true;
+    in-out property <bool> auto-start: false;
+    in-out property <bool> start-as-admin: false;
 
-    // 回调接口（由 Rust controller.rs 绑定）
+    // 回调接口
     callback refresh-devices();
     callback inspect-device(string);
     callback eject-device(string, bool);
@@ -57,16 +88,19 @@ export component AppWindow inherits Window {
     callback release-graceful(int);
     callback release-handle(int);
     callback release-force-kill(int);
-    callback request-deep-scan(bool); // true = device, false = file
+    callback request-deep-scan(bool);
     callback tab-changed(int);
     callback device-locks-closed();
     callback auto-refresh-changed(bool);
     callback dark-mode-changed(bool);
     callback probe-ms-changed(int);
+    callback auto-start-changed(bool);
+    callback start-as-admin-changed(bool);
+    callback relaunch-as-admin-clicked();
 
     VerticalLayout {
         padding: 14px;
-        spacing: 10px;
+        spacing: 12px;
 
         // 顶部导航栏
         HorizontalLayout {
@@ -74,11 +108,11 @@ export component AppWindow inherits Window {
             spacing: 10px;
 
             HorizontalLayout {
-                spacing: 8px;
+                spacing: 7px;
                 Text {
                     text: "unhold";
                     color: Theme.text-primary;
-                    font-size: 18px;
+                    font-size: 17px;
                     font-weight: 800;
                     vertical-alignment: center;
                 }
@@ -88,6 +122,23 @@ export component AppWindow inherits Window {
                     font-size: 13px;
                     font-weight: 600;
                     vertical-alignment: center;
+                }
+                if is-elevated : Rectangle {
+                    height: 19px;
+                    y: 6px;
+                    border-radius: 9px;
+                    background: Theme.safe-bg;
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        Text {
+                            text: "管理员";
+                            color: Theme.safe-fg;
+                            font-size: 10px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
                 }
             }
 
@@ -104,7 +155,7 @@ export component AppWindow inherits Window {
                     spacing: 2px;
 
                     for tab[idx] in ["外置设备", "文件解锁", "设置"] : Rectangle {
-                        width: 78px;
+                        width: 80px;
                         border-radius: 6px;
                         background: active-tab == idx ? Theme.surface : transparent;
                         Text {
@@ -126,21 +177,27 @@ export component AppWindow inherits Window {
                 }
             }
 
-            ActionButton {
-                label: "刷新设备";
-                clicked => { root.refresh-devices(); }
+            HorizontalLayout {
+                spacing: 6px;
+                width: 96px;
+                alignment: end;
+
+                if active-tab == 0 : ActionButton {
+                    label: "刷新";
+                    clicked => { root.refresh-devices(); }
+                }
             }
         }
 
         if show-wow64-warning : Rectangle {
-            height: 28px;
+            height: 26px;
             border-radius: 6px;
             background: Theme.caution-bg;
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 10px;
                 Text {
-                    text: "提示：当前在 64 位 Windows 上运行 32 位版本，建议换用 x64 版以完整探测 64 位进程工作目录。";
+                    text: "当前在 64 位系统运行 32 位版本，建议换用 x64 版以获得完整扫描能力";
                     color: Theme.caution-fg;
                     font-size: 11px;
                     vertical-alignment: center;
@@ -148,7 +205,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // -------------------- Tab 0: 外置设备 --------------------
+        // ==================== Tab 0: 外置设备 ====================
         if active-tab == 0 : VerticalLayout {
             vertical-stretch: 1;
             spacing: 10px;
@@ -164,14 +221,14 @@ export component AppWindow inherits Window {
                     alignment: center;
                     spacing: 6px;
                     Text {
-                        text: "当前未检测到 U 盘、移动硬盘或光驱";
+                        text: "未检测到外置存储设备";
                         color: Theme.text-primary;
                         font-size: 14px;
                         font-weight: 600;
                         horizontal-alignment: center;
                     }
                     Text {
-                        text: "插入外置存储设备后将通过系统热插拔事件自动出现，无需轮询。";
+                        text: "插入 U 盘、移动硬盘或光驱后将自动显示";
                         color: Theme.text-secondary;
                         font-size: 12px;
                         horizontal-alignment: center;
@@ -199,7 +256,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: "设备占用进程树 (" + root.selected-device-id + ")";
+                        text: "占用进程 · " + root.selected-device-id;
                         color: Theme.text-primary;
                         font-size: 13px;
                         font-weight: 700;
@@ -208,12 +265,13 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 6px;
                         ActionButton {
-                            label: "温和释放低风险并重试弹出";
+                            label: "温和释放并弹出";
                             primary: true;
                             clicked => { root.eject-device(root.selected-device-id, true); }
                         }
                         ActionButton {
                             label: "收起";
+                            subtle: true;
                             clicked => {
                                 root.show-device-locks = false;
                                 root.device-locks-closed();
@@ -227,14 +285,15 @@ export component AppWindow inherits Window {
                     rows: root.device-lock-rows;
                     summary-text: root.device-lock-summary;
                     inaccessible-count: root.device-inaccessible-count;
+                    is-elevated: root.is-elevated;
                     release-window(pid) => { root.release-window(pid); }
                     release-graceful(pid) => { root.release-graceful(pid); }
                     release-handle(pid) => { root.release-handle(pid); }
                     release-kill-request(pid, name, risk) => {
                         root.dialog-mode = 1;
                         root.dialog-pending-pid = pid;
-                        root.dialog-title = "确认强制终止进程？";
-                        root.dialog-detail = "即将强杀进程 " + name + " (PID " + pid + ")。强制终止可能导致该程序未保存的内容丢失，请确认当前无重要未保存数据。";
+                        root.dialog-title = "确认强制结束进程？";
+                        root.dialog-detail = "即将强制结束 " + name + " (PID " + pid + ")，未保存的数据可能会丢失。";
                         root.dialog-visible = true;
                     }
                     deep-scan-clicked => { root.request-deep-scan(true); }
@@ -242,25 +301,23 @@ export component AppWindow inherits Window {
             }
         }
 
-        // -------------------- Tab 1: 文件解锁 --------------------
+        // ==================== Tab 1: 文件解锁 ====================
         if active-tab == 1 : VerticalLayout {
             vertical-stretch: 1;
             spacing: 10px;
 
-            // 拖放区 + 路径输入框
             Rectangle {
-                height: 82px;
                 border-radius: 10px;
                 background: file-dragging-over ? Theme.accent-soft : Theme.surface;
                 border-width: file-dragging-over ? 2px : 1px;
                 border-color: file-dragging-over ? Theme.accent : Theme.border;
 
                 VerticalLayout {
-                    padding: 10px;
-                    spacing: 8px;
+                    padding: 12px;
+                    spacing: 9px;
 
                     Text {
-                        text: file-dragging-over ? "松开鼠标立即扫描该路径占用..." : "拖入任意删不掉的文件 / 文件夹到此窗口，或手动输入路径：";
+                        text: file-dragging-over ? "松开即可扫描占用" : "拖入文件或文件夹，或输入路径";
                         color: file-dragging-over ? Theme.accent : Theme.text-secondary;
                         font-size: 12px;
                         font-weight: 600;
@@ -270,29 +327,33 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         LineEdit {
                             horizontal-stretch: 1;
-                            placeholder-text: "例如：E:\\资料\\报告.docx 或 /media/usb/file";
+                            placeholder-text: "例如：E:\\文档.docx 或 /media/usb/file";
                             text <=> root.target-file-path;
                             accepted => { root.scan-file-path(root.target-file-path); }
                         }
                         ActionButton {
-                            label: "扫描占用";
+                            label: "扫描";
                             primary: true;
+                            enabled: root.target-file-path != "";
                             clicked => { root.scan-file-path(root.target-file-path); }
                         }
+                    }
+
+                    if root.target-file-path != "" : HorizontalLayout {
+                        alignment: end;
+                        spacing: 6px;
                         ActionButton {
-                            label: "移入回收站";
-                            enabled: root.target-file-path != "";
+                            label: "解锁并移入回收站";
                             clicked => { root.delete-target-path(root.target-file-path, true); }
                         }
                         ActionButton {
-                            label: "永久删除";
+                            label: "解锁并永久删除";
                             danger: true;
-                            enabled: root.target-file-path != "";
                             clicked => {
                                 root.dialog-mode = 2;
                                 root.dialog-pending-path = root.target-file-path;
-                                root.dialog-title = "确认永久删除目标？";
-                                root.dialog-detail = "将温和释放低风险占用后永久删除：\n" + root.target-file-path + "\n\n该操作不可恢复（建议使用「移入回收站」）。";
+                                root.dialog-title = "确认永久删除？";
+                                root.dialog-detail = "将释放低风险占用后永久删除：\n" + root.target-file-path + "\n\n此操作不可恢复。";
                                 root.dialog-visible = true;
                             }
                         }
@@ -305,101 +366,171 @@ export component AppWindow inherits Window {
                 rows: root.file-lock-rows;
                 summary-text: root.file-lock-summary;
                 inaccessible-count: root.file-inaccessible-count;
+                is-elevated: root.is-elevated;
                 release-window(pid) => { root.release-window(pid); }
                 release-graceful(pid) => { root.release-graceful(pid); }
                 release-handle(pid) => { root.release-handle(pid); }
                 release-kill-request(pid, name, risk) => {
                     root.dialog-mode = 1;
                     root.dialog-pending-pid = pid;
-                    root.dialog-title = "确认强制终止进程？";
-                    root.dialog-detail = "即将强杀进程 " + name + " (PID " + pid + ")。请确认当前无未保存的重要数据。";
+                    root.dialog-title = "确认强制结束进程？";
+                    root.dialog-detail = "即将强制结束 " + name + " (PID " + pid + ")，未保存的数据可能会丢失。";
                     root.dialog-visible = true;
                 }
                 deep-scan-clicked => { root.request-deep-scan(false); }
             }
         }
 
-        // -------------------- Tab 2: 设置 --------------------
-        if active-tab == 2 : Rectangle {
+        // ==================== Tab 2: 设置 ====================
+        if active-tab == 2 : ScrollView {
             vertical-stretch: 1;
-            background: Theme.surface;
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: Theme.border;
 
             VerticalLayout {
-                padding: 16px;
-                spacing: 14px;
-                alignment: start;
+                spacing: 10px;
+                padding-right: 4px;
 
-                HorizontalLayout {
-                    alignment: space-between;
+                // 卡片 1：外观与常规
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
                     VerticalLayout {
-                        spacing: 2px;
-                        Text { text: "深色外观主题"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
-                        Text { text: "切换浅色/深色界面配色（纯 CPU 软渲染，低内存开销）"; color: Theme.text-secondary; font-size: 11px; }
-                    }
-                    Switch {
-                        checked <=> Theme.dark-mode;
-                        toggled => { root.dark-mode-changed(Theme.dark-mode); }
-                    }
-                }
+                        padding: 14px;
+                        spacing: 12px;
 
-                Rectangle { height: 1px; background: Theme.border; }
+                        SettingRow {
+                            title: "深色外观";
+                            Switch {
+                                checked <=> Theme.dark-mode;
+                                toggled => { root.dark-mode-changed(Theme.dark-mode); }
+                            }
+                        }
 
-                HorizontalLayout {
-                    alignment: space-between;
-                    VerticalLayout {
-                        spacing: 2px;
-                        Text { text: "窗口打开时实时刷新占用与写流量"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
-                        Text { text: "主窗口可见时每 1.5 秒自动更新设备写入灯与占用进程列表；关闭回托盘后立即休眠（0% CPU）"; color: Theme.text-secondary; font-size: 11px; }
-                    }
-                    Switch {
-                        checked <=> root.auto-refresh;
-                        toggled => { root.auto-refresh-changed(root.auto-refresh); }
-                    }
-                }
+                        Rectangle { height: 1px; background: Theme.border; }
 
-                Rectangle { height: 1px; background: Theme.border; }
-
-                HorizontalLayout {
-                    alignment: space-between;
-                    VerticalLayout {
-                        spacing: 2px;
-                        Text { text: "安全弹出写流量探测时长"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
-                        Text { text: "弹出遇阻时连续采样写流量的时间窗口（默认 500ms）"; color: Theme.text-secondary; font-size: 11px; }
-                    }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        for ms in [300, 500, 800] : ActionButton {
-                            label: ms + " ms";
-                            primary: root.probe-ms == ms;
-                            clicked => {
-                                root.probe-ms = ms;
-                                root.probe-ms-changed(ms);
+                        SettingRow {
+                            title: "实时刷新占用列表";
+                            subtitle: "窗口打开时自动更新，隐藏回托盘后自动休眠";
+                            Switch {
+                                checked <=> root.auto-refresh;
+                                toggled => { root.auto-refresh-changed(root.auto-refresh); }
                             }
                         }
                     }
                 }
 
-                Rectangle { height: 1px; background: Theme.border; }
+                // 卡片 2：启动与权限
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border;
 
-                VerticalLayout {
-                    spacing: 4px;
-                    Text { text: "安全风控与低占用说明"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
-                    Text {
-                        text: "• 点击窗口关闭按钮将自动隐藏至系统托盘休眠，待机 CPU ≈ 0%。\n• 弹出外置设备前强制执行 500ms 写流量探测，检测到活跃写入时自动标红拦截。\n• 渲染后端：Slint winit-software（免 OpenGL/Vulkan 驱动，适配 Win7 及国产信创平台）。\n• 开源协议：GNU GPLv3。";
-                        color: Theme.text-secondary;
-                        font-size: 12px;
-                        wrap: word-wrap;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        SettingRow {
+                            title: "开机自动启动";
+                            subtitle: "登录后自动静默驻留系统托盘";
+                            Switch {
+                                checked <=> root.auto-start;
+                                toggled => { root.auto-start-changed(root.auto-start); }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border; }
+
+                        SettingRow {
+                            title: "以管理员身份启动";
+                            subtitle: "打开时请求提权（Windows 弹 UAC，UOS / 麒麟输入系统密码）";
+                            Switch {
+                                checked <=> root.start-as-admin;
+                                toggled => { root.start-as-admin-changed(root.start-as-admin); }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border; }
+
+                        SettingRow {
+                            title: "当前运行权限";
+                            subtitle: is-elevated
+                                ? "已具备管理员权限，可扫描与释放系统级占用"
+                                : "当前为普通用户权限，部分系统后台进程需要提权查看";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+
+                                if is-elevated : Rectangle {
+                                    height: 26px;
+                                    border-radius: 6px;
+                                    background: Theme.safe-bg;
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        Text {
+                                            text: "管理员";
+                                            color: Theme.safe-fg;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                if !is-elevated && can-relaunch-admin : ActionButton {
+                                    label: "立即提权重启";
+                                    primary: true;
+                                    clicked => { root.relaunch-as-admin-clicked(); }
+                                }
+                            }
+                        }
                     }
+                }
+
+                // 卡片 3：安全弹出
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        SettingRow {
+                            title: "写入活动检测时长";
+                            subtitle: "弹出遇阻时采样磁盘写流量的时间窗口";
+                            HorizontalLayout {
+                                spacing: 6px;
+                                for ms in [300, 500, 800] : ActionButton {
+                                    label: ms + " ms";
+                                    primary: root.probe-ms == ms;
+                                    clicked => {
+                                        root.probe-ms = ms;
+                                        root.probe-ms-changed(ms);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "unhold v0.1.0 · GNU GPLv3";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
                 }
             }
         }
 
-        // 底部状态栏
+        // 底部精简状态栏
         Rectangle {
-            height: 26px;
+            height: 24px;
             border-radius: 6px;
             background: status-is-error ? Theme.danger-bg : Theme.surface-alt;
             HorizontalLayout {
@@ -416,7 +547,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    // 写入中拦截 / 强杀 / 永久删除确认对话框覆盖层
+    // 高危拦截 / 强杀 / 永久删除确认弹窗
     DangerDialog {
         width: 100%;
         height: 100%;

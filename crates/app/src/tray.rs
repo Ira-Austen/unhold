@@ -5,6 +5,7 @@ pub enum TrayCommand {
     ShowMain,
     ShowFileUnlock,
     EjectDevice(String),
+    RelaunchAsAdmin,
     Quit,
 }
 
@@ -112,6 +113,7 @@ mod windows_impl {
     const CMD_SHOW_MAIN: usize = 1001;
     const CMD_SHOW_FILE: usize = 1002;
     const CMD_QUIT: usize = 1003;
+    const CMD_RELAUNCH_ADMIN: usize = 1004;
     const CMD_DEVICE_BASE: usize = 2000;
 
     struct TrayGlobalState {
@@ -157,6 +159,7 @@ mod windows_impl {
                     match id {
                         CMD_SHOW_MAIN => (st.callback)(TrayCommand::ShowMain),
                         CMD_SHOW_FILE => (st.callback)(TrayCommand::ShowFileUnlock),
+                        CMD_RELAUNCH_ADMIN => (st.callback)(TrayCommand::RelaunchAsAdmin),
                         CMD_QUIT => (st.callback)(TrayCommand::Quit),
                         n if n >= CMD_DEVICE_BASE => {
                             let idx = n - CMD_DEVICE_BASE;
@@ -216,13 +219,22 @@ mod windows_impl {
         }
 
         let show_txt = wide("打开主窗口");
-        let file_txt = wide("拖放文件查占用");
-        let quit_txt = wide("退出 unhold");
+        let file_txt = wide("文件解锁");
+        let admin_txt = wide("以管理员身份重启");
+        let quit_txt = wide("退出");
 
         unsafe {
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_MAIN, PCWSTR(show_txt.as_ptr()));
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_FILE, PCWSTR(file_txt.as_ptr()));
+            if !crate::system::is_elevated() {
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    CMD_RELAUNCH_ADMIN,
+                    PCWSTR(admin_txt.as_ptr()),
+                );
+            }
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, PCWSTR(quit_txt.as_ptr()));
 
@@ -408,7 +420,7 @@ mod linux_impl {
             );
             items.push(
                 ksni::menu::StandardItem {
-                    label: "拖放文件查占用".into(),
+                    label: "文件解锁".into(),
                     activate: Box::new(|this: &mut Self| {
                         (this.callback)(TrayCommand::ShowFileUnlock);
                     }),
@@ -416,10 +428,22 @@ mod linux_impl {
                 }
                 .into(),
             );
+            if !crate::system::is_elevated() && crate::system::supports_admin_relaunch() {
+                items.push(
+                    ksni::menu::StandardItem {
+                        label: "以管理员身份重启".into(),
+                        activate: Box::new(|this: &mut Self| {
+                            (this.callback)(TrayCommand::RelaunchAsAdmin);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             items.push(ksni::MenuItem::Separator);
             items.push(
                 ksni::menu::StandardItem {
-                    label: "退出 unhold".into(),
+                    label: "退出".into(),
                     activate: Box::new(|this: &mut Self| {
                         (this.callback)(TrayCommand::Quit);
                     }),

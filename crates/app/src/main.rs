@@ -6,6 +6,7 @@ use fontique as _;
 mod controller;
 mod hotplug;
 mod settings;
+mod system;
 mod tray;
 
 slint::include_modules!();
@@ -26,29 +27,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    // 单实例锁：二次启动直接唤起已有托盘实例并退出
-    let _instance_guard = match single_instance::acquire_or_wake() {
+    let args: Vec<String> = std::env::args().collect();
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+    let is_elevated_relaunch = args.iter().any(|a| a == "--elevated-relaunch");
+
+    let initial_settings = settings::AppSettings::load();
+
+    // 若用户开启了「以管理员身份启动」，手动打开且当前非管理员时自动请求提权：
+    // - Windows 弹出 UAC（用户点取消则自动以普通权限继续运行）
+    // - Linux (UOS / 银河麒麟) 弹出 pkexec 密码框，提权成功后由新实例接管并通知旧实例退出
+    if initial_settings.start_as_admin
+        && !system::is_elevated()
+        && !is_elevated_relaunch
+        && !start_minimized
+        && system::supports_admin_relaunch()
+    {
+        if system::relaunch_as_admin(false).is_ok() {
+            #[cfg(windows)]
+            return Ok(());
+        }
+    }
+
+    // 单实例锁：二次启动直接唤起已有实例；提权重启时等待旧实例退出后无缝接管
+    let _instance_guard = match single_instance::acquire_or_wake(is_elevated_relaunch) {
         single_instance::InstanceStatus::AlreadyRunning => return Ok(()),
         single_instance::InstanceStatus::Primary(guard) => guard,
     };
 
-    // 默认强制采用 winit + 纯 CPU 软渲染（兼容 Win7 及国产信创无 3D 驱动环境）
+    // 默认采用 winit + CPU 软渲染（兼容 Win7 及国产信创无 3D 驱动环境）
     let _ = slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
         .select();
 
-    let initial_settings = settings::AppSettings::load();
-
     let app = AppWindow::new()?;
     app.global::<Theme>().set_dark_mode(initial_settings.dark_mode);
     app.set_auto_refresh(initial_settings.auto_refresh);
     app.set_probe_ms(initial_settings.probe_ms as i32);
+    app.set_auto_start(system::is_autostart_enabled());
+    app.set_start_as_admin(initial_settings.start_as_admin);
+    app.set_is_elevated(system::is_elevated());
+    app.set_can_relaunch_admin(system::supports_admin_relaunch());
     app.set_show_wow64_warning(unhold_core::is_wow64_environment());
 
     let ctrl = AppController::new(app.as_weak(), initial_settings);
 
-    // 绑定窗口原生文件拖放事件 (winit WindowEvent::DroppedFile)
+    // 绑定窗口原生文件拖放事件
     {
         let weak = app.as_weak();
         let ctrl_drop = Arc::clone(&ctrl);
@@ -81,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 隐藏即休眠：点击关闭按钮隐藏回系统托盘而非退出进程，并暂停实时刷新使待机 CPU 归零
+    // 点击关闭隐藏回托盘并休眠实时监测线程
     {
         let weak = app.as_weak();
         let ctrl_hide = Arc::clone(&ctrl);
@@ -94,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 绑定所有 UI 回调至后台控制器
+    // 绑定所有 UI 回调
     {
         let c = Arc::clone(&ctrl);
         app.on_refresh_devices(move || c.refresh_devices());
@@ -165,6 +189,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let c = Arc::clone(&ctrl);
         app.on_probe_ms_changed(move |ms| c.set_probe_ms(ms as u64));
     }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_auto_start_changed(move |enabled| c.set_auto_start(enabled));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_start_as_admin_changed(move |enabled| c.set_start_as_admin(enabled));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_relaunch_as_admin_clicked(move || c.relaunch_as_admin());
+    }
 
     // 启动跨平台系统托盘
     {
@@ -204,6 +240,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
                 ctrl_tray.eject_device(dev_id, false);
             }
+            TrayCommand::RelaunchAsAdmin => {
+                ctrl_tray.relaunch_as_admin();
+            }
             TrayCommand::Quit => {
                 ctrl_tray.set_window_visible(false);
                 let _ = slint::quit_event_loop();
@@ -212,26 +251,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctrl.attach_tray(tray_handle);
     }
 
-    // Linux 单实例唤醒监听线程
+    // Linux 单实例唤醒 & 提权平滑替换监听线程
     #[cfg(target_os = "linux")]
     {
         let weak = app.as_weak();
         let ctrl_wake = Arc::clone(&ctrl);
-        single_instance::start_linux_wake_listener(move || {
-            ctrl_wake.set_window_visible(true);
-            let w = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = w.upgrade() {
-                    let _ = ui.show();
-                }
-            });
-        });
+        single_instance::start_linux_ipc_listener(
+            move || {
+                ctrl_wake.set_window_visible(true);
+                let w = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        let _ = ui.show();
+                    }
+                });
+            },
+            move || {
+                let _ = slint::quit_event_loop();
+            },
+        );
     }
 
-    // 启动前台实时监测线程（窗口隐藏回托盘时通过 Condvar 彻底阻塞休眠，0% CPU）
+    // 启动前台实时监测线程（窗口隐藏回托盘时通过 Condvar 彻底阻塞休眠）
     ctrl.start_live_monitor();
 
-    // 启动纯事件驱动热插拔监听（零轮询）
+    // 启动纯事件驱动热插拔监听
     {
         let ctrl_hp = Arc::clone(&ctrl);
         hotplug::start_hotplug_listener(move || {
@@ -239,15 +283,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 首次拉取设备并展示主窗口（支持 --minimized 参数静默启动到托盘）
+    // 首次拉取设备并展示主窗口
     ctrl.refresh_devices();
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
     if !start_minimized {
         ctrl.set_window_visible(true);
         app.show()?;
     }
 
-    // 保持事件循环存活直到用户从托盘明确点击「退出」
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
@@ -271,9 +313,10 @@ mod single_instance {
     }
 
     #[cfg(windows)]
-    pub fn acquire_or_wake() -> InstanceStatus {
+    pub fn acquire_or_wake(wait_for_previous: bool) -> InstanceStatus {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
+        use std::time::Duration;
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{
             GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM,
@@ -286,12 +329,29 @@ mod single_instance {
         }
 
         let name = wide(r"Local\unhold_single_instance_mutex");
-        let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
-        let Ok(handle) = handle else {
-            return InstanceStatus::Primary(Guard(windows::Win32::Foundation::HANDLE::default()));
-        };
+        let retries = if wait_for_previous { 20 } else { 1 };
 
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        for attempt in 0..retries {
+            let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
+            let Ok(handle) = handle else {
+                return InstanceStatus::Primary(Guard(
+                    windows::Win32::Foundation::HANDLE::default(),
+                ));
+            };
+
+            if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                return InstanceStatus::Primary(Guard(handle));
+            }
+
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+
+            if wait_for_previous && attempt + 1 < retries {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+
             let class_name = wide("unhold_wake_window");
             if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) } {
                 if !hwnd.0.is_null() {
@@ -300,13 +360,10 @@ mod single_instance {
                     }
                 }
             }
-            unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(handle);
-            }
             return InstanceStatus::AlreadyRunning;
         }
 
-        InstanceStatus::Primary(Guard(handle))
+        InstanceStatus::Primary(Guard(windows::Win32::Foundation::HANDLE::default()))
     }
 
     #[cfg(target_os = "linux")]
@@ -328,22 +385,46 @@ mod single_instance {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn acquire_or_wake() -> InstanceStatus {
+    pub fn acquire_or_wake(replace_previous: bool) -> InstanceStatus {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        // 提权后的新实例通过 UNHOLD_REPLACE_SOCK 通知原普通权限实例退出
+        if replace_previous {
+            if let Some(old_sock) = std::env::var_os("UNHOLD_REPLACE_SOCK") {
+                if let Ok(mut stream) = UnixStream::connect(&old_sock) {
+                    let _ = stream.write_all(b"QUIT\n");
+                    drop(stream);
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
 
         let path = socket_path();
         if let Ok(mut stream) = UnixStream::connect(&path) {
-            let _ = stream.write_all(b"SHOW\n");
-            return InstanceStatus::AlreadyRunning;
+            if replace_previous {
+                let _ = stream.write_all(b"QUIT\n");
+                drop(stream);
+                std::thread::sleep(Duration::from_millis(150));
+            } else {
+                let _ = stream.write_all(b"SHOW\n");
+                return InstanceStatus::AlreadyRunning;
+            }
         }
         let _ = std::fs::remove_file(&path);
         InstanceStatus::Primary(Guard(path))
     }
 
     #[cfg(target_os = "linux")]
-    pub fn start_linux_wake_listener<F: Fn() + Send + 'static>(on_wake: F) {
+    pub fn start_linux_ipc_listener<F, Q>(on_wake: F, on_quit: Q)
+    where
+        F: Fn() + Send + 'static,
+        Q: Fn() + Send + 'static,
+    {
+        use std::io::Read;
         use std::os::unix::net::UnixListener;
+
         let path = socket_path();
         let _ = std::thread::Builder::new()
             .name("unhold-ipc-linux".into())
@@ -351,9 +432,15 @@ mod single_instance {
                 let Ok(listener) = UnixListener::bind(&path) else {
                     return;
                 };
-                for stream in listener.incoming().flatten() {
-                    drop(stream);
-                    on_wake();
+                for mut stream in listener.incoming().flatten() {
+                    let mut buf = String::new();
+                    let _ = stream.read_to_string(&mut buf);
+                    if buf.trim() == "QUIT" {
+                        on_quit();
+                        break;
+                    } else {
+                        on_wake();
+                    }
                 }
             });
     }
@@ -362,7 +449,7 @@ mod single_instance {
     pub struct Guard;
 
     #[cfg(not(any(windows, target_os = "linux")))]
-    pub fn acquire_or_wake() -> InstanceStatus {
+    pub fn acquire_or_wake(_wait_for_previous: bool) -> InstanceStatus {
         InstanceStatus::Primary(Guard)
     }
 }

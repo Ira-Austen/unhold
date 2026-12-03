@@ -8,6 +8,8 @@ pub struct AppSettings {
     pub dark_mode: bool,
     pub auto_refresh: bool,
     pub probe_ms: u64,
+    /// 手动启动时自动请求以管理员权限运行（Windows 弹 UAC，Linux/UOS/麒麟 弹 pkexec 密码框）
+    pub start_as_admin: bool,
 }
 
 impl Default for AppSettings {
@@ -16,6 +18,7 @@ impl Default for AppSettings {
             dark_mode: false,
             auto_refresh: true,
             probe_ms: 500,
+            start_as_admin: false,
         }
     }
 }
