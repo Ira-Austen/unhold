@@ -12,7 +12,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_FONTCONFIG_DLOPEN: "1"
 
 jobs:
   windows:
@@ -66,7 +65,8 @@ jobs:
       - name: Build Win7-compatible Release binaries (${{ matrix.arch }})
         shell: pwsh
         run: |
-          $flags = "-C target-feature=+crt-static -C link-arg=$env:YY_THUNK_OBJ ${{ matrix.extra_flags }}".Trim()
+          # 使用 MSVC link.exe 配合 YY_Thunks_for_Win7.obj，使 .obj thunk 优先覆盖高版本 API 导入表
+          $flags = "-C linker=link.exe -C target-feature=+crt-static -C link-arg=$env:YY_THUNK_OBJ ${{ matrix.extra_flags }}".Trim()
           $env:RUSTFLAGS = $flags
           Write-Host "RUSTFLAGS=$env:RUSTFLAGS"
           cargo build --release --workspace --target ${{ matrix.target }}

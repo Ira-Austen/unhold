@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+use fontique as _;
+
 mod controller;
 mod hotplug;
 mod settings;

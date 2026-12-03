@@ -4520,6 +4520,7 @@ dependencies = [
 name = "unhold-app"
 version = "0.1.0"
 dependencies = [
+ "fontique",
  "ksni",
  "serde",
  "serde_json",

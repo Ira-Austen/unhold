@@ -37,9 +37,6 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# 启用 fontconfig 运行时 dlopen，实现 Linux 交叉编译零外部 C 库链接依赖
-export RUST_FONTCONFIG_DLOPEN=1
-
 cd "$REPO_ROOT"
 
 if [[ -n "$TARGET" ]]; then

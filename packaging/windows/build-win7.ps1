@@ -20,7 +20,11 @@ Set-Location $RepoRoot
 
 $Target = if ($Arch -eq "x64") { "x86_64-pc-windows-msvc" } else { "i686-pc-windows-msvc" }
 $SubDir = if ($Arch -eq "x64") { "x64" } else { "x86" }
-$RustFlags = @("-C", "target-feature=+crt-static")
+# 接入 YY-Thunks 需使用 MSVC link.exe（rust-lld 对 .obj 与 raw-dylib 重复导入符号严格报错）
+$RustFlags = @("-C", "linker=link.exe", "-C", "target-feature=+crt-static")
+if ($Arch -eq "x86") {
+    $RustFlags += @("-C", "link-arg=/SAFESEH:NO")
+}
 
 if ($YyThunksDir -and (Test-Path $YyThunksDir)) {
     $ThunkObj = Join-Path $YyThunksDir "objs\$SubDir\YY_Thunks_for_Win7.obj"

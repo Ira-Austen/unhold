@@ -11,7 +11,6 @@ ARG BASE_IMAGE=cr.loongnix.cn/library/debian:buster
 FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive
-ENV RUST_FONTCONFIG_DLOPEN=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl build-essential pkg-config file \
