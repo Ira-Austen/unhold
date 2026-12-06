@@ -122,7 +122,7 @@ where
         });
     }
 
-    // Step 4: 按分级温和释放策略释放
+    // Step 4: 按分级温和释放策略自动解除占用（绝不触碰活跃写入或系统关键进程）
     for entry in &scan.entries {
         if risk::is_explorer_process(&entry.name) {
             let _ = engine.release(entry, ReleaseAction::CloseExplorerWindow);
@@ -131,7 +131,13 @@ where
         if entry.is_system_critical {
             continue;
         }
-        if entry.risk == RiskLevel::Safe || opts.force {
+        if entry.risk == RiskLevel::Safe {
+            let graceful = engine.release(entry, ReleaseAction::GracefulClose);
+            if graceful.is_err() && !entry.raw_handles.is_empty() {
+                let _ = engine.release(entry, ReleaseAction::CloseHandleOnly);
+            }
+        } else if entry.risk == RiskLevel::Caution {
+            // 静止的读写占用（当前 0 B/s 写入）：仅发送温和关闭信号（Windows 发 WM_CLOSE 允许保存，Linux 发 SIGTERM）
             let graceful = engine.release(entry, ReleaseAction::GracefulClose);
             if graceful.is_err() && opts.force {
                 let _ = engine.release(entry, ReleaseAction::ForceTerminate);
@@ -158,9 +164,21 @@ where
         Ok(outcome) => Ok(outcome),
         Err(UnholdError::Busy { message, .. }) => {
             let updated_scan = engine.scan(&target).ok().map(Box::new);
+            let final_scan = updated_scan.or_else(|| Some(Box::new(scan)));
+            let friendly_msg = match final_scan.as_deref() {
+                Some(s) if !s.entries.is_empty() => format!(
+                    "已自动尝试释放，仍有 {} 个进程占用设备，请在下方手动处理后重试",
+                    s.entries.len()
+                ),
+                Some(s) if s.inaccessible_process_count > 0 => format!(
+                    "跳过了 {} 个高权限进程，可能存在系统服务占用，请尝试提权扫描",
+                    s.inaccessible_process_count
+                ),
+                _ => message,
+            };
             Err(UnholdError::Busy {
-                message,
-                scan: updated_scan.or_else(|| Some(Box::new(scan))),
+                message: friendly_msg,
+                scan: final_scan,
             })
         }
         Err(other) => Err(other),

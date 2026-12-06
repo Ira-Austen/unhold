@@ -245,16 +245,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 点击关闭隐藏回托盘并休眠实时监测线程
-    {
+    // 先启动跨平台系统托盘，再根据托盘是否可用决定窗口关闭行为（有托盘隐藏驻留，无托盘直接退出防幽灵进程）
+    let tray_available = {
         let weak = app.as_weak();
+        let ctrl_tray = Arc::clone(&ctrl);
+        let tray_handle = tray::start_tray(move |cmd| match cmd {
+            TrayCommand::ShowMain => {
+                ctrl_tray.set_window_visible(true);
+                ctrl_tray.refresh_devices();
+                let w = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        let _ = ui.show();
+                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
+                        sync_native_window_theme(&ui, mode, None);
+                    }
+                });
+            }
+            TrayCommand::ShowFileUnlock => {
+                ctrl_tray.set_active_tab(1);
+                ctrl_tray.set_window_visible(true);
+                let w = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_active_tab(1);
+                        let _ = ui.show();
+                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
+                        sync_native_window_theme(&ui, mode, None);
+                    }
+                });
+            }
+            TrayCommand::EjectDevice(dev_id) => {
+                ctrl_tray.set_active_tab(0);
+                ctrl_tray.set_window_visible(true);
+                let w = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_active_tab(0);
+                        let _ = ui.show();
+                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
+                        sync_native_window_theme(&ui, mode, None);
+                    }
+                });
+                ctrl_tray.eject_device(dev_id, true);
+            }
+            TrayCommand::RelaunchAsAdmin => {
+                ctrl_tray.relaunch_as_admin();
+            }
+            TrayCommand::Quit => {
+                ctrl_tray.set_window_visible(false);
+                let _ = slint::quit_event_loop();
+            }
+        });
+        let ok = tray_handle.is_available();
+        ctrl.attach_tray(tray_handle);
+        ok
+    };
+
+    // 点击关闭：托盘可用时隐藏回托盘并休眠监测线程（0% CPU）；无托盘宿主时正常退出，避免变成无法唤起的后台幽灵进程
+    {
         let ctrl_hide = Arc::clone(&ctrl);
         app.window().on_close_requested(move || {
             ctrl_hide.set_window_visible(false);
-            if let Some(ui) = weak.upgrade() {
-                let _ = ui.hide();
+            if !tray_available {
+                let _ = slint::quit_event_loop();
             }
-            CloseRequestResponse::KeepWindowShown
+            CloseRequestResponse::HideWindow
         });
     }
 
@@ -349,61 +405,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_relaunch_as_admin_clicked(move || c.relaunch_as_admin());
     }
 
-    // 启动跨平台系统托盘
-    {
-        let weak = app.as_weak();
-        let ctrl_tray = Arc::clone(&ctrl);
-        let tray_handle = tray::start_tray(move |cmd| match cmd {
-            TrayCommand::ShowMain => {
-                ctrl_tray.set_window_visible(true);
-                ctrl_tray.refresh_devices();
-                let w = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = w.upgrade() {
-                        let _ = ui.show();
-                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
-                        sync_native_window_theme(&ui, mode, None);
-                    }
-                });
-            }
-            TrayCommand::ShowFileUnlock => {
-                ctrl_tray.set_active_tab(1);
-                ctrl_tray.set_window_visible(true);
-                let w = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = w.upgrade() {
-                        ui.set_active_tab(1);
-                        let _ = ui.show();
-                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
-                        sync_native_window_theme(&ui, mode, None);
-                    }
-                });
-            }
-            TrayCommand::EjectDevice(dev_id) => {
-                ctrl_tray.set_active_tab(0);
-                ctrl_tray.set_window_visible(true);
-                let w = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = w.upgrade() {
-                        ui.set_active_tab(0);
-                        let _ = ui.show();
-                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
-                        sync_native_window_theme(&ui, mode, None);
-                    }
-                });
-                ctrl_tray.eject_device(dev_id, false);
-            }
-            TrayCommand::RelaunchAsAdmin => {
-                ctrl_tray.relaunch_as_admin();
-            }
-            TrayCommand::Quit => {
-                ctrl_tray.set_window_visible(false);
-                let _ = slint::quit_event_loop();
-            }
-        });
-        ctrl.attach_tray(tray_handle);
-    }
-
     // Linux 单实例唤醒 & 提权平滑替换监听线程
     #[cfg(target_os = "linux")]
     {
@@ -438,9 +439,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // 首次拉取设备并展示主窗口（show 后同步系统原生标题栏深/浅色）
+    // 首次拉取设备并展示主窗口（若桌面无托盘宿主，则忽略 --minimized 直接显示窗口防失联）
     ctrl.refresh_devices();
-    if !start_minimized {
+    if !start_minimized || !tray_available {
         ctrl.set_window_visible(true);
         app.show()?;
         sync_native_window_theme(&app, initial_theme_mode, None);

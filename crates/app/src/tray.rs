@@ -12,6 +12,7 @@ pub enum TrayCommand {
 #[derive(Clone)]
 pub struct TrayHandle {
     devices: Arc<Mutex<Vec<(String, String)>>>,
+    available: bool,
     #[cfg(windows)]
     hwnd_raw: Arc<std::sync::atomic::AtomicIsize>,
     #[cfg(target_os = "linux")]
@@ -19,6 +20,11 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
+    /// 当前桌面环境是否已成功挂载系统托盘图标（用于决定关闭窗口时最小化回托盘还是直接退出）
+    pub fn is_available(&self) -> bool {
+        self.available
+    }
+
     pub fn update_devices(&self, list: Vec<(String, String)>) {
         if let Ok(mut guard) = self.devices.lock() {
             *guard = list;
@@ -66,14 +72,19 @@ where
     {
         let hwnd_raw = Arc::new(std::sync::atomic::AtomicIsize::new(0));
         windows_impl::spawn(Arc::clone(&devices), Arc::clone(&hwnd_raw), on_command);
-        TrayHandle { devices, hwnd_raw }
+        TrayHandle {
+            devices,
+            available: true,
+            hwnd_raw,
+        }
     }
 
     #[cfg(target_os = "linux")]
     {
-        let ksni_handle = linux_impl::spawn(Arc::clone(&devices), on_command);
+        let (ksni_handle, available) = linux_impl::spawn(Arc::clone(&devices), on_command);
         TrayHandle {
             devices,
+            available,
             ksni_handle,
         }
     }
@@ -81,7 +92,10 @@ where
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = on_command;
-        TrayHandle { devices }
+        TrayHandle {
+            devices,
+            available: false,
+        }
     }
 }
 
@@ -356,14 +370,124 @@ mod linux_impl {
     use super::*;
     use ksni::blocking::TrayMethods;
 
+    /// 纯 Rust 绘制 unhold 品牌托盘图标（蓝色圆角底 + 白色安全弹出三角形与底座横杠）
+    /// 返回 RGBA 像素数组，供 SNI(ARGB32 大端) 与 X11 XEmbed(BGRX 小端) 共用，零外部图片库依赖
+    fn render_brand_icon_rgba(size: u32) -> Vec<u8> {
+        let s = size as usize;
+        let mut rgba = vec![0u8; s * s * 4];
+        let fsize = size as f32;
+        let margin = fsize * 0.06;
+        let radius = fsize * 0.22;
+        let min_c = margin;
+        let max_c = fsize - margin;
+
+        for y in 0..s {
+            for x in 0..s {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+
+                // 圆角矩形距离判断
+                let mut inside_bg = fx >= min_c && fx <= max_c && fy >= min_c && fy <= max_c;
+                if inside_bg {
+                    let cx = if fx < min_c + radius {
+                        Some(min_c + radius)
+                    } else if fx > max_c - radius {
+                        Some(max_c - radius)
+                    } else {
+                        None
+                    };
+                    let cy = if fy < min_c + radius {
+                        Some(min_c + radius)
+                    } else if fy > max_c - radius {
+                        Some(max_c - radius)
+                    } else {
+                        None
+                    };
+                    if let (Some(cx), Some(cy)) = (cx, cy) {
+                        let dx = fx - cx;
+                        let dy = fy - cy;
+                        if dx * dx + dy * dy > radius * radius {
+                            inside_bg = false;
+                        }
+                    }
+                }
+
+                if !inside_bg {
+                    continue;
+                }
+
+                // 归一化坐标 [0, 1] 绘制白色弹出标志：上三角 + 下横杠
+                let nx = fx / fsize;
+                let ny = fy / fsize;
+
+                let in_triangle = ny >= 0.24
+                    && ny <= 0.56
+                    && (nx - 0.5).abs() <= (ny - 0.24) * 0.88;
+                let in_bar = ny >= 0.65 && ny <= 0.76 && nx >= 0.24 && nx <= 0.76;
+
+                let idx = (y * s + x) * 4;
+                if in_triangle || in_bar {
+                    rgba[idx] = 255;
+                    rgba[idx + 1] = 255;
+                    rgba[idx + 2] = 255;
+                    rgba[idx + 3] = 255;
+                } else {
+                    // #2563EB 品牌主蓝
+                    rgba[idx] = 0x25;
+                    rgba[idx + 1] = 0x63;
+                    rgba[idx + 2] = 0xEB;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+        rgba
+    }
+
+    fn brand_ksni_icon(size: u32) -> ksni::Icon {
+        let mut data = render_brand_icon_rgba(size);
+        // SNI 规范要求 ARGB32 网络字节序（大端：A, R, G, B）
+        for px in data.chunks_exact_mut(4) {
+            px.rotate_right(1);
+        }
+        ksni::Icon {
+            width: size as i32,
+            height: size as i32,
+            data,
+        }
+    }
+
+    fn brand_x11_bgrx(size: u32) -> Vec<u8> {
+        let rgba = render_brand_icon_rgba(size);
+        let mut out = Vec::with_capacity(rgba.len());
+        for px in rgba.chunks_exact(4) {
+            // 透明背景区域使用深灰蓝底色，避免在不支持 alpha 的 24-bit XEmbed 容器中出现纯黑锯齿
+            if px[3] == 0 {
+                out.extend_from_slice(&[0x2b, 0x24, 0x1e, 0x00]);
+            } else {
+                // 小端 X11 Z_PIXMAP: B, G, R, X
+                out.extend_from_slice(&[px[2], px[1], px[0], 0xff]);
+            }
+        }
+        out
+    }
+
     pub struct UnholdKsniTray {
         devices: Arc<Mutex<Vec<(String, String)>>>,
         callback: Arc<dyn Fn(TrayCommand) + Send + Sync>,
+        icons: Vec<ksni::Icon>,
     }
 
     impl ksni::Tray for UnholdKsniTray {
         fn id(&self) -> String {
             "unhold".into()
+        }
+
+        fn category(&self) -> ksni::Category {
+            ksni::Category::ApplicationStatus
+        }
+
+        fn status(&self) -> ksni::Status {
+            ksni::Status::Active
         }
 
         fn title(&self) -> String {
@@ -372,6 +496,19 @@ mod linux_impl {
 
         fn icon_name(&self) -> String {
             "drive-removable-media".into()
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            self.icons.clone()
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                icon_name: "drive-removable-media".into(),
+                icon_pixmap: self.icons.clone(),
+                title: "unhold（松手）".into(),
+                description: "外置存储安全弹出与文件解锁".into(),
+            }
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
@@ -455,14 +592,211 @@ mod linux_impl {
         }
     }
 
+    /// X11 XEmbed 系统托盘兜底（适配旧版 UOS 20 `dde-daemon` TrayManager、精简 X11 桌面、以及 pkexec root 会话）
+    fn try_spawn_xembed_tray(cb: Arc<dyn Fn(TrayCommand) + Send + Sync>) -> bool {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as _, CreateGCAux,
+            CreateWindowAux, EventMask, ImageFormat, PropMode, WindowClass,
+        };
+        use x11rb::protocol::Event;
+        use x11rb::rust_connection::RustConnection;
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+            return false;
+        };
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return false;
+        };
+        let root_win = screen.root;
+        let root_depth = screen.root_depth;
+        let root_visual = screen.root_visual;
+        let black_pixel = screen.black_pixel;
+
+        let intern = |name: &str| -> Option<u32> {
+            conn.intern_atom(false, name.as_bytes())
+                .ok()?
+                .reply()
+                .ok()
+                .map(|r| r.atom)
+        };
+
+        let sel_name = format!("_NET_SYSTEM_TRAY_S{screen_num}");
+        let (Some(sel_atom), Some(opcode_atom), Some(xembed_info_atom)) = (
+            intern(&sel_name),
+            intern("_NET_SYSTEM_TRAY_OPCODE"),
+            intern("_XEMBED_INFO"),
+        ) else {
+            return false;
+        };
+
+        let tray_owner = match conn.get_selection_owner(sel_atom).ok().and_then(|c| c.reply().ok()) {
+            Some(reply) if reply.owner != x11rb::NONE => reply.owner,
+            _ => return false,
+        };
+
+        let Ok(win) = conn.generate_id() else {
+            return false;
+        };
+        let Ok(gc) = conn.generate_id() else {
+            return false;
+        };
+
+        let init_size: u16 = 24;
+        let win_aux = CreateWindowAux::new()
+            .background_pixel(black_pixel)
+            .event_mask(
+                EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::STRUCTURE_NOTIFY,
+            );
+        if conn
+            .create_window(
+                root_depth,
+                win,
+                root_win,
+                0,
+                0,
+                init_size,
+                init_size,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                root_visual,
+                &win_aux,
+            )
+            .is_err()
+        {
+            return false;
+        }
+
+        // 设置 _XEMBED_INFO: version = 0, flags = XEMBED_MAPPED (1)
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            xembed_info_atom,
+            xembed_info_atom,
+            &[0u32, 1u32],
+        );
+        let _ = conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"unhold\0unhold\0",
+        );
+        if let (Some(net_wm_name), Some(utf8)) = (intern("_NET_WM_NAME"), intern("UTF8_STRING")) {
+            let _ = conn.change_property8(
+                PropMode::REPLACE,
+                win,
+                net_wm_name,
+                utf8,
+                "unhold（松手）".as_bytes(),
+            );
+        }
+
+        if conn.create_gc(gc, win, &CreateGCAux::new()).is_err() {
+            return false;
+        }
+
+        // 向 _NET_SYSTEM_TRAY_S<screen> 拥有者发送 SYSTEM_TRAY_REQUEST_DOCK (0)
+        let dock_msg = ClientMessageEvent::new(
+            32,
+            tray_owner,
+            opcode_atom,
+            ClientMessageData::from([x11rb::CURRENT_TIME, 0u32, win, 0u32, 0u32]),
+        );
+        if conn
+            .send_event(false, tray_owner, EventMask::NO_EVENT, dock_msg)
+            .is_err()
+        {
+            return false;
+        }
+        if conn.flush().is_err() {
+            return false;
+        }
+
+        let _ = std::thread::Builder::new()
+            .name("unhold-tray-xembed".into())
+            .spawn(move || {
+                let mut cur_w: u16 = init_size;
+                let mut cur_h: u16 = init_size;
+                let draw = |c: &RustConnection, w: u16, h: u16| {
+                    let side = w.min(h).clamp(16, 64);
+                    let pixels = brand_x11_bgrx(side as u32);
+                    let ox = ((w.saturating_sub(side)) / 2) as i16;
+                    let oy = ((h.saturating_sub(side)) / 2) as i16;
+                    let _ = c.put_image(
+                        ImageFormat::Z_PIXMAP,
+                        win,
+                        gc,
+                        side,
+                        side,
+                        ox,
+                        oy,
+                        0,
+                        root_depth,
+                        &pixels,
+                    );
+                    let _ = c.flush();
+                };
+
+                while let Ok(event) = conn.wait_for_event() {
+                    match event {
+                        Event::Expose(_) => draw(&conn, cur_w, cur_h),
+                        Event::ConfigureNotify(ev) => {
+                            if ev.width > 0 && ev.height > 0 {
+                                cur_w = ev.width;
+                                cur_h = ev.height;
+                                draw(&conn, cur_w, cur_h);
+                            }
+                        }
+                        Event::ButtonPress(_) => {
+                            (cb)(TrayCommand::ShowMain);
+                        }
+                        Event::DestroyNotify(ev) if ev.window == win => break,
+                        _ => {}
+                    }
+                }
+            });
+
+        true
+    }
+
     pub fn spawn<F: Fn(TrayCommand) + Send + Sync + 'static>(
         devices: Arc<Mutex<Vec<(String, String)>>>,
         cb: F,
-    ) -> Option<ksni::blocking::Handle<UnholdKsniTray>> {
-        let tray = UnholdKsniTray {
-            devices,
-            callback: Arc::new(cb),
+    ) -> (Option<ksni::blocking::Handle<UnholdKsniTray>>, bool) {
+        let cb: Arc<dyn Fn(TrayCommand) + Send + Sync> = Arc::new(cb);
+        let icons = vec![brand_ksni_icon(24), brand_ksni_icon(32)];
+
+        let make_tray = || UnholdKsniTray {
+            devices: Arc::clone(&devices),
+            callback: Arc::clone(&cb),
+            icons: icons.clone(),
         };
-        tray.spawn().ok()
+
+        // 1. 优先尝试标准 StatusNotifierItem (SNI)
+        match make_tray().spawn() {
+            Ok(handle) => return (Some(handle), true),
+            Err(ksni::Error::WontShow) => {
+                // 部分 UOS / 麒麟桌面 StatusNotifierWatcher 存在但 IsStatusNotifierHostRegistered 返回 false，
+                // 强制启用 assume_sni_available 注册，避免误判无托盘
+                tracing::info!("SNI Watcher 报告无 Host，尝试 assume_sni_available 重试");
+                if let Ok(handle) = make_tray().assume_sni_available(true).spawn() {
+                    return (Some(handle), true);
+                }
+            }
+            Err(err) => {
+                tracing::warn!("Linux SNI 托盘注册失败 ({err})，尝试 X11 XEmbed 托盘兜底");
+            }
+        }
+
+        // 2. 自动兜底：X11 XEmbed (_NET_SYSTEM_TRAY_S0)，兼容旧版 UOS 20 与 pkexec root 会话
+        if try_spawn_xembed_tray(cb) {
+            tracing::info!("已启用 X11 XEmbed 系统托盘兜底");
+            return (None, true);
+        }
+
+        tracing::warn!("未检测到可用的系统托盘宿主（关闭窗口将直接退出程序）");
+        (None, false)
     }
 }

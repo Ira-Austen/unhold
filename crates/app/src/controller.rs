@@ -479,7 +479,7 @@ impl AppController {
             }
             ctrl.set_device_busy(&dev.id, true);
             ctrl.set_status(
-                format!("正在对 {} 执行刷盘与安全弹出...", dev.display_name),
+                format!("正在安全解除占用并弹出 {}...", dev.display_name),
                 false,
             );
 
@@ -550,7 +550,7 @@ impl AppController {
                         }
                         ctrl.apply_device_scan(&dev.id, *s, true);
                     }
-                    ctrl.set_status(format!("无法直接弹出：{message}"), true);
+                    ctrl.set_status(message, true);
                 }
                 Err(err) => {
                     ctrl.set_status(format!("弹出失败：{err}"), true);

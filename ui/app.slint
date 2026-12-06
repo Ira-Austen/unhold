@@ -280,7 +280,7 @@ export component AppWindow inherits Window {
                             device: dev;
                             selected: dev.id == root.selected-device-id;
                             inspect-clicked(id) => { root.inspect-device(id); }
-                            eject-clicked(id) => { root.eject-device(id, false); }
+                            eject-clicked(id) => { root.eject-device(id, true); }
                         }
                     }
                 }
@@ -312,7 +312,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 6px;
                         ActionButton {
-                            label: "温和释放并弹出";
+                            label: "重新安全弹出";
                             primary: true;
                             clicked => { root.eject-device(root.selected-device-id, true); }
                         }

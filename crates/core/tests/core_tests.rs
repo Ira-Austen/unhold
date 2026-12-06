@@ -177,6 +177,68 @@ fn safe_eject_closes_explorer_window_without_killing_explorer() {
     );
 }
 
+#[test]
+fn safe_eject_auto_releases_safe_and_idle_caution_without_force_kill() {
+    let dev = MockEngine::sample_device();
+    let engine = MockEngine {
+        busy_until_released: AtomicBool::new(true),
+        active_write_bps: 0,
+        in_flight_io: 0,
+        entries: vec![
+            LockEntry {
+                pid: 1001,
+                ppid: Some(1),
+                name: "reader.exe".into(),
+                exe_path: None,
+                user: None,
+                is_current_user: true,
+                is_system_critical: false,
+                access_mode: AccessMode::ReadOnly,
+                risk: RiskLevel::Safe,
+                write_bytes_per_sec: 0,
+                locked_paths: vec![PathBuf::from(r"E:\doc.pdf")],
+                raw_handles: vec![0x10],
+            },
+            LockEntry {
+                pid: 1002,
+                ppid: Some(1),
+                name: "editor.exe".into(),
+                exe_path: None,
+                user: None,
+                is_current_user: true,
+                is_system_critical: false,
+                access_mode: AccessMode::Write,
+                risk: RiskLevel::Caution,
+                write_bytes_per_sec: 0,
+                locked_paths: vec![PathBuf::from(r"E:\notes.txt")],
+                raw_handles: vec![],
+            },
+        ],
+        released_actions: Mutex::new(Vec::new()),
+        eject_calls: AtomicUsize::new(0),
+    };
+
+    let outcome = safe_eject_device(
+        &engine,
+        &dev,
+        SafeEjectOptions {
+            release_safe: true,
+            force: false,
+            probe_ms: 50,
+        },
+    )
+    .expect("一键安全弹出应自动温和释放常规与静止读写占用");
+
+    assert!(outcome.powered_off);
+    assert_eq!(
+        *engine.released_actions.lock().unwrap(),
+        vec![
+            (1001, ReleaseAction::GracefulClose),
+            (1002, ReleaseAction::GracefulClose),
+        ]
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_single_file_lock_detection_and_pipe_deadlock_resilience() {
