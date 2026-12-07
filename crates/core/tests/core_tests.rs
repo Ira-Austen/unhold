@@ -239,6 +239,50 @@ fn safe_eject_auto_releases_safe_and_idle_caution_without_force_kill() {
     );
 }
 
+#[test]
+fn safe_eject_does_not_false_block_on_zero_bps_read_inflight() {
+    let dev = MockEngine::sample_device();
+    // 模拟设备 0 B/s 写入但存在瞬时读在途 I/O = 1，且占用进程仅为只读/文件管理器（无写入句柄）
+    let engine = MockEngine {
+        busy_until_released: AtomicBool::new(true),
+        active_write_bps: 0,
+        in_flight_io: 1,
+        entries: vec![LockEntry {
+            pid: 2048,
+            ppid: Some(1),
+            name: "dde-file-manager".into(),
+            exe_path: None,
+            user: None,
+            is_current_user: true,
+            is_system_critical: false,
+            access_mode: AccessMode::WorkingDir,
+            risk: RiskLevel::Safe,
+            write_bytes_per_sec: 4096, // 模拟进程写系统盘缓存的噪音
+            locked_paths: vec![PathBuf::from("/media/user/USB")],
+            raw_handles: vec![],
+        }],
+        released_actions: Mutex::new(Vec::new()),
+        eject_calls: AtomicUsize::new(0),
+    };
+
+    let outcome = safe_eject_device(
+        &engine,
+        &dev,
+        SafeEjectOptions {
+            release_safe: true,
+            force: false,
+            probe_ms: 50,
+        },
+    )
+    .expect("0 B/s 且无写入句柄时不应触发高危写入误拦截");
+
+    assert!(outcome.powered_off);
+    assert_eq!(
+        *engine.released_actions.lock().unwrap(),
+        vec![(2048, ReleaseAction::CloseExplorerWindow)]
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_single_file_lock_detection_and_pipe_deadlock_resilience() {

@@ -47,10 +47,16 @@ pub fn probe_device_write(
 
     let delta_bytes = bytes2.saturating_sub(bytes1);
     let write_bps = delta_bytes.saturating_mul(1000) / elapsed_ms;
+    // QueueDepth 包含读请求与瞬时刷盘队列：仅当有实际写速率，或采样首尾均持续挂起队列时才上报
+    let in_flight_io = if write_bps > 0 || (queue1 > 0 && queue2 > 0) {
+        queue2 as u64
+    } else {
+        0
+    };
 
     Ok(IoProbeSample {
         write_bytes_per_sec: write_bps,
-        in_flight_io: queue1.max(queue2) as u64,
+        in_flight_io,
         sample_duration_ms: elapsed_ms,
     })
 }

@@ -144,19 +144,33 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
         });
     }
 
-    // 尝试采样命中进程的实时写速率 (/proc/<pid>/io)
-    if !entries.is_empty() {
-        let rates = sample_proc_io_write_bps(&entries, 120);
+    // 仅对实际持有写入句柄 (AccessMode::Write) 的进程采样 /proc/<pid>/io，
+    // 防止只读/目录停留进程（如 dde-file-manager 写系统盘缓存）被误判为正在写入 U 盘
+    let write_entries: Vec<LockEntry> = entries
+        .iter()
+        .filter(|e| e.access_mode == AccessMode::Write)
+        .cloned()
+        .collect();
+    if !write_entries.is_empty() {
+        let rates = sample_proc_io_write_bps(&write_entries, 120);
         for e in &mut entries {
-            if let Some(&bps) = rates.get(&e.pid) {
-                e.write_bytes_per_sec = bps;
-                e.risk = assess_entry_risk(e.access_mode, bps, 0, 0, e.is_system_critical);
+            if e.access_mode == AccessMode::Write {
+                if let Some(&bps) = rates.get(&e.pid) {
+                    e.write_bytes_per_sec = bps;
+                    e.risk = assess_entry_risk(e.access_mode, bps, 0, 0, e.is_system_critical);
+                }
             }
         }
     }
 
     entries.sort_by(|a, b| b.risk.cmp(&a.risk).then_with(|| a.pid.cmp(&b.pid)));
-    let device_write_bps = entries.iter().map(|e| e.write_bytes_per_sec).sum();
+    // 设备级扫描的 device_write_bps 由块设备 /sys/block/<dev>/stat 探测提供，不叠加进程级全盘 I/O
+    let device_write_bps = match target {
+        LockTarget::Device(_) => 0,
+        LockTarget::File(_) | LockTarget::Directory(_) => {
+            entries.iter().map(|e| e.write_bytes_per_sec).sum()
+        }
+    };
 
     Ok(ScanResult {
         target: target.display_label(),

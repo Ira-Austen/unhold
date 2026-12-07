@@ -49,7 +49,9 @@ export component AppWindow inherits Window {
     in-out property <int> active-tab: 0; // 0 = 外置设备, 1 = 文件解锁, 2 = 设置
     in-out property <bool> show-wow64-warning: false;
     in-out property <bool> is-elevated: false;
+    in-out property <bool> has-persistent-caps: false;
     in-out property <bool> can-relaunch-admin: true;
+    in-out property <bool> can-grant-persistent-caps: false;
 
     // 自动消失的悬浮 Toast 通知（替代底部常驻灰条，隐藏后零占用）
     in-out property <string> toast-text: "";
@@ -106,6 +108,7 @@ export component AppWindow inherits Window {
     callback auto-start-changed(bool);
     callback start-as-admin-changed(bool);
     callback relaunch-as-admin-clicked();
+    callback grant-persistent-caps-clicked();
 
     public function apply-color-scheme(dark: bool) {
         Theme.dark-mode = dark;
@@ -155,7 +158,7 @@ export component AppWindow inherits Window {
                         padding-left: 8px;
                         padding-right: 8px;
                         Text {
-                            text: "管理员";
+                            text: has-persistent-caps ? "免密权限" : "管理员";
                             color: Theme.safe-fg;
                             font-size: 12px;
                             font-weight: 400;
@@ -532,9 +535,13 @@ export component AppWindow inherits Window {
 
                     SettingRow {
                         title: "当前运行权限";
-                        subtitle: is-elevated
-                            ? "已具备管理员权限，可扫描与释放系统级占用"
-                            : "普通用户权限，部分系统后台进程需提权查看";
+                        subtitle: has-persistent-caps
+                            ? "已获持久免密权限（含系统级扫描与释放，无需每次输密码）"
+                            : is-elevated
+                                ? "已具备管理员权限，可扫描与释放系统级占用"
+                                : can-grant-persistent-caps
+                                    ? "普通权限；点击「一次授权免密」后以后启动均无需输密码"
+                                    : "普通用户权限，部分系统后台进程需提权查看";
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: end;
@@ -547,7 +554,7 @@ export component AppWindow inherits Window {
                                     padding-left: 10px;
                                     padding-right: 10px;
                                     Text {
-                                        text: "管理员";
+                                        text: has-persistent-caps ? "免密权限" : "管理员";
                                         color: Theme.safe-fg;
                                         font-size: 12px;
                                         font-weight: 400;
@@ -556,9 +563,15 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if !is-elevated && can-relaunch-admin : ActionButton {
-                                label: "立即提权重启";
+                            if !is-elevated && can-grant-persistent-caps : ActionButton {
+                                label: "一次授权免密";
                                 primary: true;
+                                clicked => { root.grant-persistent-caps-clicked(); }
+                            }
+
+                            if !is-elevated && can-relaunch-admin : ActionButton {
+                                label: can-grant-persistent-caps ? "临时提权" : "立即提权重启";
+                                primary: !can-grant-persistent-caps;
                                 clicked => { root.relaunch-as-admin-clicked(); }
                             }
                         }

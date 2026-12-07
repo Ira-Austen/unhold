@@ -45,10 +45,17 @@ pub fn probe_device_write(
 
     let delta_bytes = sectors2.saturating_sub(sectors1).saturating_mul(SECTOR_BYTES);
     let write_bps = delta_bytes.saturating_mul(1000) / elapsed_ms;
+    // /sys/block/<dev>/stat 的 in_flight 包含读请求与瞬时 syncfs 抖动：
+    // 仅当有实际写入字节，或整个采样窗口首尾均持续存在未完成队列时才上报在途 I/O
+    let in_flight_io = if write_bps > 0 || (inflight1 > 0 && inflight2 > 0) {
+        inflight2
+    } else {
+        0
+    };
 
     Ok(IoProbeSample {
         write_bytes_per_sec: write_bps,
-        in_flight_io: inflight1.max(inflight2),
+        in_flight_io,
         sample_duration_ms: elapsed_ms,
     })
 }

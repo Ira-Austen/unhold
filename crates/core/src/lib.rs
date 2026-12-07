@@ -84,8 +84,30 @@ where
 
     let probe = probe_res.unwrap_or_default();
     let mut scan = scan_res?;
-    scan.device_write_bps = scan.device_write_bps.max(probe.write_bytes_per_sec);
-    scan.in_flight_io = scan.in_flight_io.max(probe.in_flight_io);
+
+    // 以真实块设备/卷探测结果为准，杜绝进程写系统盘或纯读在途 I/O 触发“0 B/s 写入高危拦截”误报
+    let has_write_handle = scan
+        .entries
+        .iter()
+        .any(|e| e.access_mode == model::AccessMode::Write);
+    let unknown_high_priv = scan.entries.is_empty() && scan.inaccessible_process_count > 0;
+
+    scan.device_write_bps = probe.write_bytes_per_sec;
+    scan.in_flight_io = if probe.write_bytes_per_sec > 0
+        || (probe.in_flight_io > 0 && (has_write_handle || unknown_high_priv))
+    {
+        probe.in_flight_io
+    } else {
+        0
+    };
+
+    // 若真实外置设备在整个探测窗口内写速率为 0 且无写相关在途 I/O，
+    // 清除进程级全盘 /proc/<pid>/io 写速率，避免把进程写本地系统盘误判成写 U 盘
+    if scan.device_write_bps == 0 && scan.in_flight_io == 0 {
+        for entry in &mut scan.entries {
+            entry.write_bytes_per_sec = 0;
+        }
+    }
 
     // 结合最新写流量重算每个条目的风险级别
     for entry in &mut scan.entries {
@@ -151,7 +173,7 @@ where
     let recheck_probe = engine
         .probe_device_write(device, 250)
         .unwrap_or_default();
-    if recheck_probe.is_active() {
+    if recheck_probe.write_bytes_per_sec > 0 {
         return Err(UnholdError::ActiveWriteBlocked {
             write_bps: recheck_probe.write_bytes_per_sec,
             in_flight_io: recheck_probe.in_flight_io,

@@ -186,14 +186,18 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     let self_pid = unsafe { GetCurrentProcessId() };
     acc_by_pid.remove(&self_pid);
 
-    // 补充进程元数据与进程级实时写速率
+    // 仅对持有写入句柄 (AccessMode::Write) 的进程采样进程级写速率，避免将写系统盘日志/缓存误判为写入外置设备
     let snapshot = take_process_snapshot();
     let current_user_sid = get_current_user_sid();
-    let pids: Vec<u32> = acc_by_pid.keys().copied().collect();
-    let write_rates = if pids.is_empty() {
+    let write_pids: Vec<u32> = acc_by_pid
+        .iter()
+        .filter(|(_, acc)| acc.access_mode == Some(AccessMode::Write))
+        .map(|(&pid, _)| pid)
+        .collect();
+    let write_rates = if write_pids.is_empty() {
         HashMap::new()
     } else {
-        sample_processes_write_bps(&pids, 120)
+        sample_processes_write_bps(&write_pids, 120)
     };
 
     let mut entries = Vec::with_capacity(acc_by_pid.len());
@@ -236,7 +240,13 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     // 高风险优先排序
     entries.sort_by(|a, b| b.risk.cmp(&a.risk).then_with(|| a.pid.cmp(&b.pid)));
 
-    let device_write_bps = entries.iter().map(|e| e.write_bytes_per_sec).sum();
+    // 设备级扫描的 device_write_bps 由卷级 IOCTL_DISK_PERFORMANCE 探测提供，不叠加进程级全盘 I/O
+    let device_write_bps = match target {
+        LockTarget::Device(_) => 0,
+        LockTarget::File(_) | LockTarget::Directory(_) => {
+            entries.iter().map(|e| e.write_bytes_per_sec).sum()
+        }
+    };
 
     Ok(ScanResult {
         target: target.display_label(),

@@ -2,7 +2,7 @@
 //! - Windows: TokenElevation + HKCU\...\Run + ShellExecuteW("runas")
 //! - Linux (统信 UOS / 银河麒麟 / 主流桌面): geteuid() + ~/.config/autostart + pkexec env DISPLAY/XAUTHORITY
 
-/// 检测当前进程是否已具备管理员 / root 权限
+/// 检测当前进程是否已具备管理员 / root 权限（Linux 下也识别通过 setcap 授予的免密扫描与释放能力）
 pub fn is_elevated() -> bool {
     #[cfg(windows)]
     {
@@ -10,11 +10,48 @@ pub fn is_elevated() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        unsafe { libc::geteuid() == 0 }
+        unsafe { libc::geteuid() == 0 } || linux_impl::has_scan_capabilities()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         false
+    }
+}
+
+/// Linux 专属：当前是否正通过文件能力 (setcap) 免密具备系统级扫描与释放权限（无需以 root 运行）
+pub fn has_persistent_caps() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { libc::geteuid() != 0 } && linux_impl::has_scan_capabilities()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Linux 专属：系统是否支持通过 `pkexec setcap` 一次性授予持久免密权限
+pub fn supports_persistent_grant() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::find_pkexec().is_some() && linux_impl::find_setcap().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Linux 专属：通过一次 pkexec 密码授权为当前程序写入最小内核能力 (cap_dac_read_search, cap_sys_ptrace, cap_kill)，
+/// 随后以普通桌面用户身份平滑重启，之后每次启动与开机自启均免输密码且保留完整原生托盘
+pub fn grant_persistent_caps_and_relaunch() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::grant_persistent_caps_and_relaunch()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("当前平台不支持免密能力授权".into())
     }
 }
 
@@ -326,6 +363,84 @@ mod linux_impl {
         ["/usr/bin/pkexec", "/bin/pkexec"]
             .into_iter()
             .find(|p| Path::new(p).exists())
+    }
+
+    pub fn find_setcap() -> Option<&'static str> {
+        ["/sbin/setcap", "/usr/sbin/setcap", "/bin/setcap", "/usr/bin/setcap"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+    }
+
+    /// 检查 /proc/self/status 的 CapEff 位图，判断是否已具备
+    /// CAP_DAC_READ_SEARCH (2) | CAP_KILL (5) | CAP_SYS_PTRACE (19)
+    pub fn has_scan_capabilities() -> bool {
+        const REQUIRED_MASK: u64 = (1u64 << 2) | (1u64 << 5) | (1u64 << 19);
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return false;
+        };
+        for line in status.lines() {
+            if let Some(hex) = line.strip_prefix("CapEff:") {
+                if let Ok(mask) = u64::from_str_radix(hex.trim(), 16) {
+                    return (mask & REQUIRED_MASK) == REQUIRED_MASK;
+                }
+            }
+        }
+        false
+    }
+
+    /// 一次性调用 `pkexec setcap` 赋予最小必需内核能力，成功后以当前普通用户身份平滑重启生效
+    pub fn grant_persistent_caps_and_relaunch() -> Result<(), String> {
+        let pkexec = find_pkexec().ok_or_else(|| "系统未安装 pkexec，无法请求授权".to_string())?;
+        let setcap = find_setcap().ok_or_else(|| {
+            "系统未安装 setcap 工具（libcap2-bin），请使用临时提权重启".to_string()
+        })?;
+        let raw_exe =
+            std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+        let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+
+        let output = Command::new(pkexec)
+            .arg(setcap)
+            .arg("cap_dac_read_search,cap_sys_ptrace,cap_kill=ep")
+            .arg(&exe)
+            .output()
+            .map_err(|e| format!("调用 pkexec setcap 失败: {e}"))?;
+
+        if !output.status.success() {
+            let code = output.status.code().unwrap_or(-1);
+            if code == 126 || code == 127 {
+                return Err("已取消管理员授权".into());
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("Operation not supported")
+                || stderr.contains("EOPNOTSUPP")
+                || stderr.contains("not supported")
+            {
+                return Err(
+                    "当前所在文件系统不支持免密授权（如 FAT32/NTFS U 盘），请将程序复制到本地 Linux 目录（如 ~/unhold）后再试"
+                        .into(),
+                );
+            }
+            let detail = stderr.trim();
+            return Err(if detail.is_empty() {
+                format!("授予免密权限失败（退出码 {code}）")
+            } else {
+                format!("授予免密权限失败：{detail}")
+            });
+        }
+
+        // 文件能力在下次 exec 时生效：直接以当前普通桌面用户重启自身（保留完整 SNI 托盘与主题）
+        let old_sock = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("unhold.sock");
+
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--elevated-relaunch")
+            .env("SLINT_BACKEND", "winit-software")
+            .env("UNHOLD_REPLACE_SOCK", &old_sock);
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("免密授权已写入，但自动重启失败，请手动重新打开程序: {e}"))
     }
 
     pub fn is_autostart_enabled() -> bool {
