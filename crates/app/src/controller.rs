@@ -189,7 +189,7 @@ impl AppController {
 
     pub fn relaunch_as_admin(self: &Arc<Self>) {
         if system::is_elevated() {
-            self.set_status("当前已具备系统级扫描与释放权限".into(), false);
+            self.set_status("当前已以管理员身份运行".into(), false);
             return;
         }
         let ctrl = Arc::clone(self);
@@ -210,20 +210,6 @@ impl AppController {
                 Err(err) => {
                     ctrl.set_status(err, true);
                 }
-            }
-        });
-    }
-
-    pub fn grant_persistent_caps(self: &Arc<Self>) {
-        if system::is_elevated() {
-            self.set_status("当前已具备免密系统权限".into(), false);
-            return;
-        }
-        let ctrl = Arc::clone(self);
-        thread::spawn(move || {
-            ctrl.set_status("请在系统弹窗输入一次密码，授权后永久免密生效...".into(), false);
-            if let Err(err) = system::grant_persistent_caps_and_relaunch() {
-                ctrl.set_status(err, true);
             }
         });
     }

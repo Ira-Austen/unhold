@@ -196,9 +196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_auto_start(system::is_autostart_enabled());
     app.set_start_as_admin(initial_settings.start_as_admin);
     app.set_is_elevated(system::is_elevated());
-    app.set_has_persistent_caps(system::has_persistent_caps());
     app.set_can_relaunch_admin(system::supports_admin_relaunch());
-    app.set_can_grant_persistent_caps(system::supports_persistent_grant());
     app.set_show_wow64_warning(unhold_core::is_wow64_environment());
 
     let ctrl = AppController::new(app.as_weak(), initial_settings);
@@ -405,10 +403,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let c = Arc::clone(&ctrl);
         app.on_relaunch_as_admin_clicked(move || c.relaunch_as_admin());
-    }
-    {
-        let c = Arc::clone(&ctrl);
-        app.on_grant_persistent_caps_clicked(move || c.grant_persistent_caps());
     }
 
     // Linux 单实例唤醒 & 提权平滑替换监听线程
