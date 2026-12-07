@@ -10,7 +10,8 @@ pub fn is_elevated() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        unsafe { libc::geteuid() == 0 } || linux_impl::has_scan_capabilities()
+        let is_root = unsafe { libc::geteuid() == 0 };
+        is_root || linux_impl::has_scan_capabilities()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -22,7 +23,8 @@ pub fn is_elevated() -> bool {
 pub fn has_persistent_caps() -> bool {
     #[cfg(target_os = "linux")]
     {
-        unsafe { libc::geteuid() != 0 } && linux_impl::has_scan_capabilities()
+        let is_root = unsafe { libc::geteuid() == 0 };
+        !is_root && linux_impl::has_scan_capabilities()
     }
     #[cfg(not(target_os = "linux"))]
     {
