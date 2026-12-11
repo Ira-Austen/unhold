@@ -66,8 +66,12 @@ impl VolumeEjector for WindowsEngine {
 }
 
 impl DiskRepairer for WindowsEngine {
-    fn repair_device(&self, device: &RemovableDevice) -> Result<RepairOutcome, UnholdError> {
-        repair::repair_device(device)
+    fn repair_device(
+        &self,
+        device: &RemovableDevice,
+        fast: bool,
+    ) -> Result<RepairOutcome, UnholdError> {
+        repair::repair_device(device, fast)
     }
 }
 

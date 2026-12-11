@@ -333,7 +333,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let c = Arc::clone(&ctrl);
-        app.on_repair_device(move |id| c.repair_device(id.to_string()));
+        app.on_repair_device(move |id, fast| c.repair_device(id.to_string(), fast));
     }
     {
         let c = Arc::clone(&ctrl);

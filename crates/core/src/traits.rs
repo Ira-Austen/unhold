@@ -36,6 +36,10 @@ pub trait VolumeEjector: Send + Sync {
 }
 
 pub trait DiskRepairer: Send + Sync {
-    /// 对外置存储设备执行文件系统检查与安全修复
-    fn repair_device(&self, device: &RemovableDevice) -> Result<RepairOutcome, UnholdError>;
+    /// 对外置存储设备执行文件系统检查与安全修复（fast = true 启用各文件系统官方快速安全参数）
+    fn repair_device(
+        &self,
+        device: &RemovableDevice,
+        fast: bool,
+    ) -> Result<RepairOutcome, UnholdError>;
 }

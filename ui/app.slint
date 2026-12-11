@@ -93,7 +93,7 @@ export component AppWindow inherits Window {
     callback inspect-device(string);
     callback eject-device(string, bool);
     callback wait-and-eject-device(string);
-    callback repair-device(string);
+    callback repair-device(string, bool);
     callback scan-file-path(string);
     callback delete-target-path(string, bool);
     callback release-window(int);
@@ -287,8 +287,8 @@ export component AppWindow inherits Window {
                             repair-clicked(id, name) => {
                                 root.dialog-mode = 3;
                                 root.dialog-pending-device-id = id;
-                                root.dialog-title = "确认扫描修复磁盘？";
-                                root.dialog-detail = "即将对 " + name + " 执行文件系统扫描与修复。\n\n操作将先刷新缓存并暂时卸载分区（期间请勿拔出设备），修复完成后自动重新挂载。\n注：Linux 下对 NTFS 仅执行基础清脏位与日志修复，深度修复建议在 Windows 上运行。";
+                                root.dialog-title = "选择磁盘扫描修复模式";
+                                root.dialog-detail = "目标设备：" + name + "\n\n• 快速修复（推荐）：跳过耗时的深度索引/坏道扫描，快速清理脏标志并修复常见目录错误（Windows NTFS 启用 /i /c，Linux 启用批量写与日志回放）。\n• 完整修复：执行完整文件系统逻辑结构校验。\n\n期间会暂时卸载分区，请勿拔出设备，完成后自动恢复挂载。";
                                 root.dialog-visible = true;
                             }
                         }
@@ -661,9 +661,9 @@ export component AppWindow inherits Window {
             root.dialog-visible = false;
             root.wait-and-eject-device(dev-id);
         }
-        confirm-repair-device(dev-id) => {
+        confirm-repair-device(dev-id, fast) => {
             root.dialog-visible = false;
-            root.repair-device(dev-id);
+            root.repair-device(dev-id, fast);
         }
     }
 }

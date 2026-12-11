@@ -785,8 +785,8 @@ impl AppController {
         }
     }
 
-    /// 扫描并修复外置存储文件系统（Windows: chkdsk /f /x；Linux/UOS: fsck.vfat/fsck.exfat/e2fsck/ntfsfix）
-    pub fn repair_device(self: &Arc<Self>, device_id: String) {
+    /// 扫描并修复外置存储文件系统（fast = true 使用官方快速安全模式；false 使用完整校验）
+    pub fn repair_device(self: &Arc<Self>, device_id: String, fast: bool) {
         let ctrl = Arc::clone(self);
         thread::spawn(move || {
             let Some(dev) = ctrl.find_cached_device(&device_id) else {
@@ -796,7 +796,7 @@ impl AppController {
             if ctrl.is_device_busy(&dev.id) {
                 return;
             }
-            ctrl.set_device_busy(&dev.id, Some("修复中..."));
+            ctrl.set_device_busy(&dev.id, Some(if fast { "快修中..." } else { "修复中..." }));
 
             // 修复前安全风控：若设备正处于活跃写入/落盘中，严禁直接卸载修复
             let probe = ctrl.engine.probe_device_write(&dev, 300).unwrap_or_default();
@@ -813,12 +813,13 @@ impl AppController {
                 return;
             }
 
+            let mode_txt = if fast { "快速扫描修复" } else { "完整扫描修复" };
             ctrl.set_status(
-                format!("正在对 {} 执行文件系统扫描与修复，请勿拔出...", dev.display_name),
+                format!("正在对 {} 执行{mode_txt}，请勿拔出...", dev.display_name),
                 false,
             );
 
-            let res = ctrl.engine.repair_device(&dev);
+            let res = ctrl.engine.repair_device(&dev, fast);
             ctrl.set_device_busy(&dev.id, None);
 
             match res {

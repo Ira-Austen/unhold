@@ -16,7 +16,7 @@ export component DangerDialog inherits Rectangle {
     callback confirm-force-kill(int);
     callback confirm-permanent-delete(string);
     callback confirm-wait-and-eject(string);
-    callback confirm-repair-device(string);
+    callback confirm-repair-device(string, bool);
 
     property <bool> is-info-mode: dialog-mode == 3 || dialog-mode == 4;
 
@@ -101,9 +101,14 @@ export component DangerDialog inherits Rectangle {
                     }
 
                     if dialog-mode == 3 && pending-device-id != "" : ActionButton {
-                        label: "开始扫描修复";
+                        label: "完整修复";
+                        clicked => { root.confirm-repair-device(pending-device-id, false); }
+                    }
+
+                    if dialog-mode == 3 && pending-device-id != "" : ActionButton {
+                        label: "快速修复（推荐）";
                         primary: true;
-                        clicked => { root.confirm-repair-device(pending-device-id); }
+                        clicked => { root.confirm-repair-device(pending-device-id, true); }
                     }
                 }
             }
