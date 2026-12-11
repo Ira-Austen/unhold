@@ -298,9 +298,9 @@ fn windows_single_file_lock_detection_and_pipe_deadlock_resilience() {
     std::fs::write(&temp_file, b"hello unhold").expect("write temp file");
     let _ = std::fs::remove_file(&ready_file);
 
-    // 启动子进程打开文件并写入 ready 标记，避免测试竞态
+    // 启动子进程打开文件并写入 ready 标记，避免 CI 冷启动 PowerShell 竞态
     let ps_cmd = format!(
-        "$fs = [System.IO.File]::Open('{}', 'Open', 'ReadWrite', 'None'); [System.IO.File]::WriteAllText('{}', '1'); Start-Sleep -Seconds 5; $fs.Close()",
+        "$fs = [System.IO.File]::Open('{}', 'Open', 'ReadWrite', 'None'); [System.IO.File]::WriteAllText('{}', '1'); Start-Sleep -Seconds 15; $fs.Close()",
         temp_file.display().to_string().replace('\'', "''"),
         ready_file.display().to_string().replace('\'', "''"),
     );
@@ -309,7 +309,7 @@ fn windows_single_file_lock_detection_and_pipe_deadlock_resilience() {
         .spawn()
         .expect("spawn powershell locker");
 
-    for _ in 0..40 {
+    for _ in 0..120 {
         if ready_file.exists() {
             break;
         }
