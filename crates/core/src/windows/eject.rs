@@ -22,6 +22,38 @@ use windows::Win32::System::Ioctl::{
     IOCTL_STORAGE_EJECT_MEDIA, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
 };
 
+/// 仅对目标卷执行 FlushFileBuffers 将系统缓存刷入物理磁盘
+pub fn flush_device_cache(device: &RemovableDevice) -> Result<(), UnholdError> {
+    let Some(drive_id) = extract_drive_id(&device.id).or_else(|| {
+        device
+            .mount_points
+            .first()
+            .and_then(|p| extract_drive_id(&p.to_string_lossy()))
+    }) else {
+        return Ok(());
+    };
+    let vol_path = to_wide_null(volume_device_path(&drive_id));
+    if let Some(handle) = unsafe {
+        CreateFileW(
+            PCWSTR(vol_path.as_ptr()),
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }
+    .ok()
+    .and_then(OwnedHandle::new)
+    {
+        unsafe {
+            let _ = FlushFileBuffers(handle.raw());
+        }
+    }
+    Ok(())
+}
+
 /// 严格顺序：FlushFileBuffers -> FSCTL_LOCK_VOLUME -> FSCTL_DISMOUNT_VOLUME -> 光驱弹仓 / USB CM_Request_Device_EjectW
 pub fn flush_and_eject(device: &RemovableDevice) -> Result<EjectOutcome, UnholdError> {
     let drive_id = extract_drive_id(&device.id)

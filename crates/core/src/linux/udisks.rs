@@ -2,6 +2,8 @@ use crate::model::{DeviceKind, RemovableDevice, UnholdError};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::PathBuf;
+use std::time::Duration;
+use zbus::blocking::connection::Builder as ConnectionBuilder;
 use zbus::blocking::fdo::ObjectManagerProxy;
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -13,11 +15,21 @@ const IFACE_BLOCK: &str = "org.freedesktop.UDisks2.Block";
 const IFACE_FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 
 #[derive(Debug, Clone)]
+pub(crate) struct PartitionInfo {
+    pub object_path: String,
+    pub device_node: PathBuf,
+    pub fs_type: String,
+    pub mount_points: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct DriveInfo {
     pub drive_path: String,
+    #[allow(dead_code)]
     pub block_device: Option<String>,
     pub device_node: Option<PathBuf>,
     pub filesystem_paths: Vec<String>,
+    pub partitions: Vec<PartitionInfo>,
     pub mount_points: Vec<PathBuf>,
     pub optical: bool,
     pub ejectable: bool,
@@ -195,6 +207,7 @@ pub(crate) fn find_drive_info(device: &RemovableDevice) -> Result<DriveInfo, Unh
         block_device: device.block_device.clone(),
         device_node: device.block_device.as_ref().map(|b| PathBuf::from(format!("/dev/{b}"))),
         filesystem_paths: Vec::new(),
+        partitions: Vec::new(),
         mount_points: Vec::new(),
         optical: device.kind == DeviceKind::OpticalDrive,
         ejectable: device.can_eject_media,
@@ -224,16 +237,26 @@ pub(crate) fn find_drive_info(device: &RemovableDevice) -> Result<DriveInfo, Unh
             continue;
         }
         found_drive = true;
-        if let Some(node) = get_byte_path(block_props, "Device") {
+        let part_node = get_byte_path(block_props, "Device");
+        let fs_type = get_string(block_props, "IdType");
+        if let Some(ref node) = part_node {
             if !has_iface(ifaces, "org.freedesktop.UDisks2.Partition") {
-                info.device_node = Some(PathBuf::from(&node));
+                info.device_node = Some(PathBuf::from(node));
             }
         }
         if let Some(fs_props) = find_iface(ifaces, IFACE_FILESYSTEM) {
             let mps = get_mount_points(fs_props);
             if !mps.is_empty() {
                 info.filesystem_paths.push(obj_path.to_string());
-                info.mount_points.extend(mps);
+                info.mount_points.extend(mps.clone());
+            }
+            if let Some(node) = part_node {
+                info.partitions.push(PartitionInfo {
+                    object_path: obj_path.to_string(),
+                    device_node: PathBuf::from(node),
+                    fs_type,
+                    mount_points: mps,
+                });
             }
         }
     }
@@ -247,9 +270,17 @@ pub(crate) fn find_drive_info(device: &RemovableDevice) -> Result<DriveInfo, Unh
     Ok(info)
 }
 
+/// 针对刷盘/卸载/断电使用 5 分钟长超时，避免大容量脏页回写时触发 D-Bus 默认 25 秒超时
+fn system_conn_long_timeout() -> Result<Connection, UnholdError> {
+    ConnectionBuilder::system()
+        .map_err(|e| UnholdError::System(format!("连接系统 D-Bus 失败: {e}")))?
+        .method_timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| UnholdError::System(format!("建立长超时系统 D-Bus 连接失败: {e}")))
+}
+
 pub(crate) fn unmount_filesystem(fs_obj_path: &str) -> Result<(), UnholdError> {
-    let conn = Connection::system()
-        .map_err(|e| UnholdError::System(format!("连接系统 D-Bus 失败: {e}")))?;
+    let conn = system_conn_long_timeout()?;
     let proxy = Proxy::new(&conn, UDISKS2_SERVICE, fs_obj_path, IFACE_FILESYSTEM)
         .map_err(|e| UnholdError::System(e.to_string()))?;
     let options: HashMap<&str, Value<'_>> = HashMap::new();
@@ -274,9 +305,19 @@ pub(crate) fn unmount_filesystem(fs_obj_path: &str) -> Result<(), UnholdError> {
     }
 }
 
+pub(crate) fn mount_filesystem(fs_obj_path: &str) -> Result<String, UnholdError> {
+    let conn = system_conn_long_timeout()?;
+    let proxy = Proxy::new(&conn, UDISKS2_SERVICE, fs_obj_path, IFACE_FILESYSTEM)
+        .map_err(|e| UnholdError::System(e.to_string()))?;
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let mount_path: String = proxy
+        .call("Mount", &(options,))
+        .map_err(|e| UnholdError::System(format!("UDisks2 Mount 失败: {e}")))?;
+    Ok(mount_path)
+}
+
 pub(crate) fn drive_eject(drive_obj_path: &str) -> Result<(), UnholdError> {
-    let conn = Connection::system()
-        .map_err(|e| UnholdError::System(format!("连接系统 D-Bus 失败: {e}")))?;
+    let conn = system_conn_long_timeout()?;
     let proxy = Proxy::new(&conn, UDISKS2_SERVICE, drive_obj_path, IFACE_DRIVE)
         .map_err(|e| UnholdError::System(e.to_string()))?;
     let options: HashMap<&str, Value<'_>> = HashMap::new();
@@ -287,8 +328,7 @@ pub(crate) fn drive_eject(drive_obj_path: &str) -> Result<(), UnholdError> {
 }
 
 pub(crate) fn drive_power_off(drive_obj_path: &str) -> Result<(), UnholdError> {
-    let conn = Connection::system()
-        .map_err(|e| UnholdError::System(format!("连接系统 D-Bus 失败: {e}")))?;
+    let conn = system_conn_long_timeout()?;
     let proxy = Proxy::new(&conn, UDISKS2_SERVICE, drive_obj_path, IFACE_DRIVE)
         .map_err(|e| UnholdError::System(e.to_string()))?;
     let options: HashMap<&str, Value<'_>> = HashMap::new();

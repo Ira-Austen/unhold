@@ -8,6 +8,7 @@ export component DeviceCard inherits Rectangle {
     in property <bool> selected: false;
     callback inspect-clicked(string);
     callback eject-clicked(string);
+    callback repair-clicked(string, string);
 
     background: Theme.surface;
     border-radius: 10px;
@@ -93,8 +94,15 @@ export component DeviceCard inherits Rectangle {
             }
 
             HorizontalLayout {
-                spacing: 8px;
+                spacing: 6px;
                 alignment: end;
+
+                if device.can-repair : ActionButton {
+                    label: "扫描修复";
+                    subtle: true;
+                    enabled: !device.busy;
+                    clicked => { root.repair-clicked(device.id, device.display-name); }
+                }
 
                 ActionButton {
                     label: "查看占用";
@@ -103,7 +111,7 @@ export component DeviceCard inherits Rectangle {
                 }
 
                 ActionButton {
-                    label: device.busy ? "弹出中..." : "安全弹出";
+                    label: device.busy ? device.busy-label : "安全弹出";
                     primary: true;
                     enabled: !device.busy;
                     clicked => { root.eject-clicked(device.id); }

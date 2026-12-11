@@ -5,6 +5,15 @@ use std::path::Path;
 
 const CDROMEJECT: libc::c_ulong = 0x5309;
 
+/// 仅将目标外置设备挂载点的内核脏页刷入物理磁盘（精准 syncfs，不阻塞其他系统盘）
+pub fn flush_device_cache(device: &RemovableDevice) -> Result<(), UnholdError> {
+    let info = udisks::find_drive_info(device)?;
+    for mp in &info.mount_points {
+        let _ = syncfs_mount(mp);
+    }
+    Ok(())
+}
+
 /// 精准刷盘 (syncfs) -> UDisks2 卸载所有分区 -> 光驱弹仓 / USB 硬盘断电（全程免 root）
 pub fn flush_and_eject(device: &RemovableDevice) -> Result<EjectOutcome, UnholdError> {
     let info = udisks::find_drive_info(device)?;

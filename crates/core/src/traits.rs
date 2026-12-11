@@ -1,6 +1,6 @@
 use crate::model::{
-    EjectOutcome, IoProbeSample, LockEntry, LockTarget, ReleaseAction, RemovableDevice, ScanResult,
-    UnholdError,
+    EjectOutcome, IoProbeSample, LockEntry, LockTarget, ReleaseAction, RemovableDevice,
+    RepairOutcome, ScanResult, UnholdError,
 };
 
 pub trait DeviceProvider: Send + Sync {
@@ -26,6 +26,16 @@ pub trait ProcessReleaser: Send + Sync {
 }
 
 pub trait VolumeEjector: Send + Sync {
+    /// 仅将目标设备内存缓存刷入物理磁盘（不卸载），用于「等待落盘完成后自动弹出」
+    fn flush_device_cache(&self, _device: &RemovableDevice) -> Result<(), UnholdError> {
+        Ok(())
+    }
+
     /// 强制刷盘 → 锁卷/卸载 → 硬件弹出/安全断电
     fn flush_and_eject(&self, device: &RemovableDevice) -> Result<EjectOutcome, UnholdError>;
+}
+
+pub trait DiskRepairer: Send + Sync {
+    /// 对外置存储设备执行文件系统检查与安全修复
+    fn repair_device(&self, device: &RemovableDevice) -> Result<RepairOutcome, UnholdError>;
 }

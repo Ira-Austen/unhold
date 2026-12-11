@@ -203,12 +203,25 @@ pub struct IoProbeSample {
     pub write_bytes_per_sec: u64,
     pub in_flight_io: u64,
     pub sample_duration_ms: u64,
+    /// Linux `/proc/meminfo` 中系统待落盘脏页总量（Dirty + Writeback，字节）
+    pub pending_dirty_bytes: u64,
 }
 
 impl IoProbeSample {
     pub fn is_active(&self) -> bool {
         self.write_bytes_per_sec > 0 || self.in_flight_io > 0
     }
+}
+
+/// 磁盘扫描与文件系统修复结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairOutcome {
+    pub device_id: String,
+    pub repaired: bool,
+    /// Windows 普通权限下拉起独立提权控制台执行 chkdsk 时为 true
+    pub launched_external: bool,
+    pub summary: String,
+    pub details: String,
 }
 
 /// 释放动作级别

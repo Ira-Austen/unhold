@@ -2,14 +2,15 @@ pub mod eject;
 pub mod io_probe;
 pub mod proc_scan;
 pub mod release;
+pub mod repair;
 pub mod udisks;
 
 use crate::model::{
-    EjectOutcome, IoProbeSample, LockEntry, LockTarget, ReleaseAction, RemovableDevice, ScanResult,
-    UnholdError,
+    EjectOutcome, IoProbeSample, LockEntry, LockTarget, ReleaseAction, RemovableDevice,
+    RepairOutcome, ScanResult, UnholdError,
 };
 use crate::traits::{
-    DeviceProvider, IoActivityProbe, LockScanner, ProcessReleaser, VolumeEjector,
+    DeviceProvider, DiskRepairer, IoActivityProbe, LockScanner, ProcessReleaser, VolumeEjector,
 };
 
 /// Linux 平台核心引擎实现（统信 UOS / 银河麒麟 / 主流发行版，默认免 root 完整可用）
@@ -51,7 +52,17 @@ impl ProcessReleaser for LinuxEngine {
 }
 
 impl VolumeEjector for LinuxEngine {
+    fn flush_device_cache(&self, device: &RemovableDevice) -> Result<(), UnholdError> {
+        eject::flush_device_cache(device)
+    }
+
     fn flush_and_eject(&self, device: &RemovableDevice) -> Result<EjectOutcome, UnholdError> {
         eject::flush_and_eject(device)
+    }
+}
+
+impl DiskRepairer for LinuxEngine {
+    fn repair_device(&self, device: &RemovableDevice) -> Result<RepairOutcome, UnholdError> {
+        repair::repair_device(device)
     }
 }

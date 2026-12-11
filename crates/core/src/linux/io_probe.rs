@@ -1,4 +1,4 @@
-use crate::linux_parsers::parse_sys_block_stat;
+use crate::linux_parsers::{parse_proc_meminfo_dirty_bytes, parse_sys_block_stat};
 use crate::model::{IoProbeSample, RemovableDevice, UnholdError};
 use std::fs;
 use std::thread;
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 const SECTOR_BYTES: u64 = 512;
 
-/// 读取 /sys/block/<dev>/stat 检测设备写速率与在途 I/O（完全免 root）
+/// 读取 /sys/block/<dev>/stat 检测设备写速率与在途 I/O（完全免 root），同时附带系统待落盘脏页大小
 pub fn probe_device_write(
     device: &RemovableDevice,
     duration_ms: u64,
@@ -17,6 +17,7 @@ pub fn probe_device_write(
             write_bytes_per_sec: 0,
             in_flight_io: 0,
             sample_duration_ms: dur,
+            pending_dirty_bytes: 0,
         });
     };
 
@@ -28,6 +29,7 @@ pub fn probe_device_write(
             write_bytes_per_sec: 0,
             in_flight_io: 0,
             sample_duration_ms: dur,
+            pending_dirty_bytes: 0,
         });
     };
 
@@ -40,6 +42,7 @@ pub fn probe_device_write(
             write_bytes_per_sec: 0,
             in_flight_io: inflight1,
             sample_duration_ms: elapsed_ms,
+            pending_dirty_bytes: read_pending_dirty_bytes(),
         });
     };
 
@@ -52,15 +55,27 @@ pub fn probe_device_write(
     } else {
         0
     };
+    let pending_dirty_bytes = if write_bps > 0 || in_flight_io > 0 {
+        read_pending_dirty_bytes()
+    } else {
+        0
+    };
 
     Ok(IoProbeSample {
         write_bytes_per_sec: write_bps,
         in_flight_io,
         sample_duration_ms: elapsed_ms,
+        pending_dirty_bytes,
     })
 }
 
 fn read_block_stat(path: &str) -> Option<(u64, u64)> {
     let content = fs::read_to_string(path).ok()?;
     parse_sys_block_stat(&content)
+}
+
+fn read_pending_dirty_bytes() -> u64 {
+    fs::read_to_string("/proc/meminfo")
+        .map(|c| parse_proc_meminfo_dirty_bytes(&c))
+        .unwrap_or(0)
 }

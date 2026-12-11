@@ -2,14 +2,15 @@ pub mod device;
 pub mod eject;
 pub mod io_probe;
 pub mod release;
+pub mod repair;
 pub mod scanner;
 
 use crate::model::{
-    EjectOutcome, IoProbeSample, LockEntry, LockTarget, ReleaseAction, RemovableDevice, ScanResult,
-    UnholdError,
+    EjectOutcome, IoProbeSample, LockEntry, LockTarget, ReleaseAction, RemovableDevice,
+    RepairOutcome, ScanResult, UnholdError,
 };
 use crate::traits::{
-    DeviceProvider, IoActivityProbe, LockScanner, ProcessReleaser, VolumeEjector,
+    DeviceProvider, DiskRepairer, IoActivityProbe, LockScanner, ProcessReleaser, VolumeEjector,
 };
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -55,8 +56,18 @@ impl ProcessReleaser for WindowsEngine {
 }
 
 impl VolumeEjector for WindowsEngine {
+    fn flush_device_cache(&self, device: &RemovableDevice) -> Result<(), UnholdError> {
+        eject::flush_device_cache(device)
+    }
+
     fn flush_and_eject(&self, device: &RemovableDevice) -> Result<EjectOutcome, UnholdError> {
         eject::flush_and_eject(device)
+    }
+}
+
+impl DiskRepairer for WindowsEngine {
+    fn repair_device(&self, device: &RemovableDevice) -> Result<RepairOutcome, UnholdError> {
+        repair::repair_device(device)
     }
 }
 

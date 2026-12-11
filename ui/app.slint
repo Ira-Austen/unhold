@@ -72,13 +72,14 @@ export component AppWindow inherits Window {
     in-out property <string> file-lock-summary: "";
     in-out property <int> file-inaccessible-count: 0;
 
-    // 高危拦截 / 强杀 / 永久删除确认弹窗
+    // 高危拦截 / 强杀 / 永久删除 / 磁盘修复弹窗
     in-out property <bool> dialog-visible: false;
     in-out property <int> dialog-mode: 0;
     in-out property <string> dialog-title: "";
     in-out property <string> dialog-detail: "";
     in-out property <int> dialog-pending-pid: 0;
     in-out property <string> dialog-pending-path: "";
+    in-out property <string> dialog-pending-device-id: "";
 
     // 设置项
     in-out property <int> theme-mode: 0; // 0 = 跟随系统, 1 = 浅色, 2 = 深色
@@ -91,6 +92,8 @@ export component AppWindow inherits Window {
     callback refresh-devices();
     callback inspect-device(string);
     callback eject-device(string, bool);
+    callback wait-and-eject-device(string);
+    callback repair-device(string);
     callback scan-file-path(string);
     callback delete-target-path(string, bool);
     callback release-window(int);
@@ -281,6 +284,13 @@ export component AppWindow inherits Window {
                             selected: dev.id == root.selected-device-id;
                             inspect-clicked(id) => { root.inspect-device(id); }
                             eject-clicked(id) => { root.eject-device(id, true); }
+                            repair-clicked(id, name) => {
+                                root.dialog-mode = 3;
+                                root.dialog-pending-device-id = id;
+                                root.dialog-title = "确认扫描修复磁盘？";
+                                root.dialog-detail = "即将对 " + name + " 执行文件系统扫描与修复。\n\n操作将先刷新缓存并暂时卸载分区（期间请勿拔出设备），修复完成后自动重新挂载。\n注：Linux 下对 NTFS 仅执行基础清脏位与日志修复，深度修复建议在 Windows 上运行。";
+                                root.dialog-visible = true;
+                            }
                         }
                     }
                 }
@@ -627,7 +637,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    // 高危拦截 / 强杀 / 永久删除确认弹窗
+    // 高危拦截 / 强杀 / 永久删除 / 磁盘修复弹窗
     DangerDialog {
         width: 100%;
         height: 100%;
@@ -637,6 +647,7 @@ export component AppWindow inherits Window {
         detail: root.dialog-detail;
         pending-pid: root.dialog-pending-pid;
         pending-path: root.dialog-pending-path;
+        pending-device-id: root.dialog-pending-device-id;
         cancel => { root.dialog-visible = false; }
         confirm-force-kill(pid) => {
             root.dialog-visible = false;
@@ -645,6 +656,14 @@ export component AppWindow inherits Window {
         confirm-permanent-delete(path) => {
             root.dialog-visible = false;
             root.delete-target-path(path, false);
+        }
+        confirm-wait-and-eject(dev-id) => {
+            root.dialog-visible = false;
+            root.wait-and-eject-device(dev-id);
+        }
+        confirm-repair-device(dev-id) => {
+            root.dialog-visible = false;
+            root.repair-device(dev-id);
         }
     }
 }

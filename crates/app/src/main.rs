@@ -329,6 +329,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let c = Arc::clone(&ctrl);
+        app.on_wait_and_eject_device(move |id| c.wait_and_eject_device(id.to_string()));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_repair_device(move |id| c.repair_device(id.to_string()));
+    }
+    {
+        let c = Arc::clone(&ctrl);
         app.on_scan_file_path(move |p| c.scan_file_path(p.to_string()));
     }
     {

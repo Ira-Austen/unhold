@@ -30,6 +30,7 @@ pub fn probe_device_write(
             write_bytes_per_sec: 0,
             in_flight_io: 0,
             sample_duration_ms: dur,
+            pending_dirty_bytes: 0,
         });
     };
 
@@ -42,6 +43,7 @@ pub fn probe_device_write(
             write_bytes_per_sec: 0,
             in_flight_io: queue1 as u64,
             sample_duration_ms: elapsed_ms,
+            pending_dirty_bytes: 0,
         });
     };
 
@@ -58,6 +60,7 @@ pub fn probe_device_write(
         write_bytes_per_sec: write_bps,
         in_flight_io,
         sample_duration_ms: elapsed_ms,
+        pending_dirty_bytes: 0,
     })
 }
 

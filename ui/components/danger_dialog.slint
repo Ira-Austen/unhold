@@ -3,16 +3,22 @@ import { ActionButton } from "controls.slint";
 
 export component DangerDialog inherits Rectangle {
     in property <bool> visible-dialog: false;
-    // 0 = 写入高危拦截(禁止一键强杀), 1 = 强杀进程二次确认, 2 = 永久删除二次确认
+    // 0 = 写入高危拦截(支持等待完成后自动弹出), 1 = 强杀进程二次确认, 2 = 永久删除二次确认,
+    // 3 = 磁盘扫描修复确认, 4 = 磁盘扫描修复结果报告
     in property <int> dialog-mode: 0;
     in property <string> title: "";
     in property <string> detail: "";
     in property <int> pending-pid: 0;
     in property <string> pending-path: "";
+    in property <string> pending-device-id: "";
 
     callback cancel();
     callback confirm-force-kill(int);
     callback confirm-permanent-delete(string);
+    callback confirm-wait-and-eject(string);
+    callback confirm-repair-device(string);
+
+    property <bool> is-info-mode: dialog-mode == 3 || dialog-mode == 4;
 
     if visible-dialog : Rectangle {
         width: 100%;
@@ -22,13 +28,13 @@ export component DangerDialog inherits Rectangle {
         TouchArea { }
 
         Rectangle {
-            width: 430px;
+            width: 456px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Theme.surface;
             border-radius: 12px;
             border-width: 1.5px;
-            border-color: Theme.danger-fg;
+            border-color: is-info-mode ? Theme.accent : Theme.danger-fg;
 
             VerticalLayout {
                 padding: 18px;
@@ -40,10 +46,10 @@ export component DangerDialog inherits Rectangle {
                         width: 24px;
                         height: 24px;
                         border-radius: 12px;
-                        background: Theme.danger-bg;
+                        background: is-info-mode ? Theme.accent-soft : Theme.danger-bg;
                         Text {
-                            text: "!";
-                            color: Theme.danger-fg;
+                            text: is-info-mode ? "i" : "!";
+                            color: is-info-mode ? Theme.accent : Theme.danger-fg;
                             font-weight: 700;
                             font-size: 14px;
                             horizontal-alignment: center;
@@ -52,7 +58,7 @@ export component DangerDialog inherits Rectangle {
                     }
                     Text {
                         text: root.title;
-                        color: Theme.danger-fg;
+                        color: is-info-mode ? Theme.text-primary : Theme.danger-fg;
                         font-size: 15px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -71,9 +77,15 @@ export component DangerDialog inherits Rectangle {
                     alignment: end;
 
                     ActionButton {
-                        label: dialog-mode == 0 ? "我知道了（等待写入完成）" : "取消";
-                        primary: dialog-mode == 0;
+                        label: dialog-mode == 4 ? "关闭" : (dialog-mode == 0 ? "暂不弹出" : "取消");
+                        primary: dialog-mode == 4 || (dialog-mode == 0 && pending-device-id == "");
                         clicked => { root.cancel(); }
+                    }
+
+                    if dialog-mode == 0 && pending-device-id != "" : ActionButton {
+                        label: "等待写入完成后自动弹出";
+                        primary: true;
+                        clicked => { root.confirm-wait-and-eject(pending-device-id); }
                     }
 
                     if dialog-mode == 1 : ActionButton {
@@ -86,6 +98,12 @@ export component DangerDialog inherits Rectangle {
                         label: "确认永久删除";
                         danger: true;
                         clicked => { root.confirm-permanent-delete(pending-path); }
+                    }
+
+                    if dialog-mode == 3 && pending-device-id != "" : ActionButton {
+                        label: "开始扫描修复";
+                        primary: true;
+                        clicked => { root.confirm-repair-device(pending-device-id); }
                     }
                 }
             }

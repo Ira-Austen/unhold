@@ -56,6 +56,7 @@ impl IoActivityProbe for MockEngine {
             write_bytes_per_sec: self.active_write_bps,
             in_flight_io: self.in_flight_io,
             sample_duration_ms: duration_ms,
+            pending_dirty_bytes: 0,
         })
     }
 }

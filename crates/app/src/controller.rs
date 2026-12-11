@@ -3,20 +3,22 @@ use crate::system;
 use crate::tray::TrayHandle;
 use crate::{AppWindow, DeviceItem, LockRow};
 use slint::{ModelRc, SharedString, VecModel, Weak};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use unhold_core::model::{
-    format_bytes, format_rate, AccessMode, IoProbeSample, LockEntry, LockTarget, ReleaseAction,
-    RemovableDevice, RiskLevel, ScanResult, UnholdError,
+    format_bytes, format_rate, AccessMode, DeviceKind, IoProbeSample, LockEntry, LockTarget,
+    ReleaseAction, RemovableDevice, RiskLevel, ScanResult, UnholdError,
 };
 use unhold_core::risk::{assess_entry_risk, build_process_tree, is_explorer_process};
-use unhold_core::traits::{DeviceProvider, IoActivityProbe, LockScanner, ProcessReleaser};
+use unhold_core::traits::{
+    DeviceProvider, DiskRepairer, IoActivityProbe, LockScanner, ProcessReleaser, VolumeEjector,
+};
 use unhold_core::{
     safe_delete_path, safe_eject_device, PlatformEngine, SafeEjectOptions,
 };
@@ -50,7 +52,7 @@ pub struct AppController {
     tray: Arc<Mutex<Option<TrayHandle>>>,
     devices: Mutex<Vec<RemovableDevice>>,
     device_probes: Mutex<HashMap<String, IoProbeSample>>,
-    busy_devices: Mutex<HashSet<String>>,
+    busy_devices: Mutex<HashMap<String, String>>,
     settings: Mutex<AppSettings>,
     last_entries: Mutex<HashMap<u32, LockEntry>>,
     last_device_id: Mutex<Option<String>>,
@@ -70,7 +72,7 @@ impl AppController {
             tray: Mutex::new(None).into(),
             devices: Mutex::new(Vec::new()),
             device_probes: Mutex::new(HashMap::new()),
-            busy_devices: Mutex::new(HashSet::new()),
+            busy_devices: Mutex::new(HashMap::new()),
             settings: Mutex::new(initial_settings),
             last_entries: Mutex::new(HashMap::new()),
             last_device_id: Mutex::new(None),
@@ -492,86 +494,356 @@ impl AppController {
                 ctrl.set_status(format!("未找到设备 {device_id}"), true);
                 return;
             };
+            if ctrl.is_device_busy(&dev.id) {
+                return;
+            }
             if let Ok(mut last) = ctrl.last_device_id.lock() {
                 *last = Some(dev.id.clone());
             }
-            ctrl.set_device_busy(&dev.id, true);
+            ctrl.set_device_busy(&dev.id, Some("弹出中..."));
             ctrl.set_status(
                 format!("正在安全解除占用并弹出 {}...", dev.display_name),
                 false,
             );
 
-            let probe_ms = ctrl
-                .settings
-                .lock()
-                .map(|c| c.probe_ms)
-                .unwrap_or(500);
+            // 前置快速写流量检测：精准区分「后台缓存正在落盘」与「用户程序正在持续写入」
+            let pre_probe = ctrl.engine.probe_device_write(&dev, 250).unwrap_or_default();
+            if pre_probe.is_active() {
+                ctrl.update_single_probe(&dev.id, pre_probe);
+                let target = LockTarget::Device(dev.clone());
+                let scan_opt = ctrl.engine.scan(&target).ok();
+                let has_write_handle = scan_opt
+                    .as_ref()
+                    .map(|s| s.entries.iter().any(|e| e.access_mode == AccessMode::Write))
+                    .unwrap_or(false);
 
-            let res = safe_eject_device(
-                &ctrl.engine,
-                &dev,
-                SafeEjectOptions {
-                    release_safe,
-                    force: false,
-                    probe_ms,
-                },
+                if !has_write_handle {
+                    // 无用户进程持有写入句柄 -> 纯属系统内存脏页回写落盘中，自动等待落盘完成并弹出
+                    ctrl.run_wait_for_flush_and_eject(dev, release_safe);
+                    return;
+                }
+
+                // 存在活跃写入句柄 -> 弹窗高危拦截，同时提供「等待写入完成后自动弹出」选项
+                ctrl.set_device_busy(&dev.id, None);
+                if let Some(mut s) = scan_opt {
+                    s.device_write_bps = pre_probe.write_bytes_per_sec;
+                    s.in_flight_io = pre_probe.in_flight_io;
+                    for entry in &mut s.entries {
+                        entry.risk = assess_entry_risk(
+                            entry.access_mode,
+                            entry.write_bytes_per_sec,
+                            s.device_write_bps,
+                            s.in_flight_io,
+                            entry.is_system_critical,
+                        );
+                    }
+                    if let Ok(mut st) = ctrl.monitor_state.lock() {
+                        st.device_locks_open = true;
+                        st.user_collapsed_locks = false;
+                    }
+                    ctrl.apply_device_scan(&dev.id, s, true);
+                }
+                let dirty_hint = if pre_probe.pending_dirty_bytes >= 1024 * 1024 {
+                    format!("，待落盘缓存约 {}", format_bytes(pre_probe.pending_dirty_bytes))
+                } else {
+                    String::new()
+                };
+                let detail = format!(
+                    "检测到设备 {} 正在写入数据！\n当前写入速率：{}{}，在途 I/O 队列：{}\n\n为防止文件丢失或文件系统损坏，已禁止直接弹出。可点击「等待写入完成后自动弹出」，或等传输完毕后再试。",
+                    dev.display_name,
+                    format_rate(pre_probe.write_bytes_per_sec),
+                    dirty_hint,
+                    pre_probe.in_flight_io
+                );
+                ctrl.show_active_write_dialog(
+                    "高危拦截：设备正在写入数据",
+                    detail,
+                    Some(dev.id.clone()),
+                );
+                ctrl.notify_tray(
+                    "unhold — 写入高危拦截",
+                    &format!(
+                        "{} 正在写入 ({})，已中止弹出",
+                        dev.display_name,
+                        format_rate(pre_probe.write_bytes_per_sec)
+                    ),
+                    true,
+                );
+                ctrl.set_status("检测到活跃写入，已暂停弹出（可选择等待完成后自动弹出）".into(), true);
+                return;
+            }
+
+            ctrl.execute_final_eject(&dev, release_safe);
+        });
+    }
+
+    /// 用户在高危拦截弹窗点击「等待写入完成后自动弹出」
+    pub fn wait_and_eject_device(self: &Arc<Self>, device_id: String) {
+        let ctrl = Arc::clone(self);
+        thread::spawn(move || {
+            let Some(dev) = ctrl.find_cached_device(&device_id) else {
+                ctrl.set_status(format!("未找到设备 {device_id}"), true);
+                return;
+            };
+            if ctrl.is_device_busy(&dev.id) {
+                return;
+            }
+            ctrl.run_wait_for_flush_and_eject(dev, true);
+        });
+    }
+
+    /// 持续监测落盘进度并在后台主动 syncfs 加速刷盘，待写速率归零后自动完成安全弹出
+    fn run_wait_for_flush_and_eject(
+        self: &Arc<Self>,
+        dev: RemovableDevice,
+        release_safe: bool,
+    ) {
+        self.set_device_busy(&dev.id, Some("落盘中..."));
+        self.set_status(
+            format!(
+                "检测到 {} 正在将缓存写入磁盘，请勿拔出，落盘完成后将自动弹出...",
+                dev.display_name
+            ),
+            false,
+        );
+
+        let flush_done = Arc::new(AtomicBool::new(false));
+        let flush_started = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let max_wait = Duration::from_secs(600); // 最长安全等待 10 分钟
+        let mut quiet_streak = 0u32;
+        let mut last_toast = Instant::now() - Duration::from_secs(10);
+
+        loop {
+            if started.elapsed() > max_wait {
+                self.set_device_busy(&dev.id, None);
+                self.set_status(
+                    format!("等待 {} 落盘超时（10 分钟），请检查设备连接或写入任务", dev.display_name),
+                    true,
+                );
+                return;
+            }
+
+            // 确认设备未被用户中途强拔
+            if let Ok(live_devs) = self.engine.list_removable_devices() {
+                if !live_devs.iter().any(|d| d.id.eq_ignore_ascii_case(&dev.id)) {
+                    self.set_device_busy(&dev.id, None);
+                    self.refresh_devices();
+                    self.set_status(format!("设备 {} 已移除", dev.display_name), true);
+                    return;
+                }
+            }
+
+            let sample = self.engine.probe_device_write(&dev, 500).unwrap_or_default();
+            self.update_single_probe(&dev.id, sample);
+
+            // 检查是否还有进程在持续写新数据；一旦无写入句柄，立即启动后台 syncfs 加速刷盘
+            let has_write_handle = self
+                .engine
+                .scan(&LockTarget::Device(dev.clone()))
+                .map(|s| s.entries.iter().any(|e| e.access_mode == AccessMode::Write))
+                .unwrap_or(false);
+
+            if !has_write_handle
+                && flush_started
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                let engine_clone = self.engine.clone();
+                let dev_clone = dev.clone();
+                let done_flag = Arc::clone(&flush_done);
+                let _ = thread::Builder::new()
+                    .name("unhold-syncfs-worker".into())
+                    .spawn(move || {
+                        let _ = engine_clone.flush_device_cache(&dev_clone);
+                        done_flag.store(true, Ordering::SeqCst);
+                    });
+            }
+
+            let flushing_finished = flush_started.load(Ordering::SeqCst)
+                && flush_done.load(Ordering::SeqCst);
+
+            if !sample.is_active() && !has_write_handle && flushing_finished {
+                quiet_streak += 1;
+                if quiet_streak >= 2 {
+                    break;
+                }
+            } else {
+                quiet_streak = 0;
+                if last_toast.elapsed() >= Duration::from_millis(2400) {
+                    let rate_part = if sample.write_bytes_per_sec > 0 {
+                        format_rate(sample.write_bytes_per_sec)
+                    } else if has_write_handle {
+                        "等待写入结束".into()
+                    } else {
+                        "正在刷盘".into()
+                    };
+                    let dirty_part = if sample.pending_dirty_bytes >= 1024 * 1024 {
+                        format!(" · 待落盘约 {}", format_bytes(sample.pending_dirty_bytes))
+                    } else {
+                        String::new()
+                    };
+                    self.set_status(
+                        format!(
+                            "{} 落盘中（{rate_part}{dirty_part}），请勿拔出...",
+                            dev.display_name
+                        ),
+                        false,
+                    );
+                    last_toast = Instant::now();
+                }
+            }
+
+            thread::sleep(Duration::from_millis(250));
+        }
+
+        self.set_device_busy(&dev.id, Some("弹出中..."));
+        self.execute_final_eject(&dev, release_safe);
+    }
+
+    fn execute_final_eject(self: &Arc<Self>, dev: &RemovableDevice, release_safe: bool) {
+        let probe_ms = self
+            .settings
+            .lock()
+            .map(|c| c.probe_ms)
+            .unwrap_or(500);
+
+        let res = safe_eject_device(
+            &self.engine,
+            dev,
+            SafeEjectOptions {
+                release_safe,
+                force: false,
+                probe_ms,
+            },
+        );
+        self.set_device_busy(&dev.id, None);
+
+        match res {
+            Ok(outcome) => {
+                let msg = format!("[{}] {}", outcome.device_id, outcome.message);
+                self.set_status(msg.clone(), false);
+                self.notify_tray("unhold — 安全弹出成功", &msg, false);
+                if let Ok(mut st) = self.monitor_state.lock() {
+                    st.device_locks_open = false;
+                }
+                let ui_weak = self.ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_show_device_locks(false);
+                    }
+                });
+                self.refresh_devices();
+            }
+            Err(UnholdError::ActiveWriteBlocked {
+                write_bps,
+                in_flight_io,
+                scan,
+            }) => {
+                if let Some(s) = scan {
+                    if let Ok(mut st) = self.monitor_state.lock() {
+                        st.device_locks_open = true;
+                        st.user_collapsed_locks = false;
+                    }
+                    self.apply_device_scan(&dev.id, *s, true);
+                }
+                let detail = format!(
+                    "检测到设备 {} 正在进行活跃磁盘写入！\n当前写入速率：{}，在途 I/O 队列：{}\n\n为防止文件系统损坏或数据丢失，已禁止一键强杀。可点击「等待写入完成后自动弹出」。",
+                    dev.display_name,
+                    format_rate(write_bps),
+                    in_flight_io
+                );
+                self.show_active_write_dialog(
+                    "高危拦截：设备正在写入数据",
+                    detail,
+                    Some(dev.id.clone()),
+                );
+                self.notify_tray(
+                    "unhold — 写入高危拦截",
+                    &format!(
+                        "{} 正在写入 ({})，已中止弹出",
+                        dev.display_name,
+                        format_rate(write_bps)
+                    ),
+                    true,
+                );
+                self.set_status("高危拦截：检测到活跃写入流量，已中止弹出".into(), true);
+            }
+            Err(UnholdError::Busy { message, scan }) => {
+                if let Some(s) = scan {
+                    if let Ok(mut st) = self.monitor_state.lock() {
+                        st.device_locks_open = true;
+                        st.user_collapsed_locks = false;
+                    }
+                    self.apply_device_scan(&dev.id, *s, true);
+                }
+                self.set_status(message, true);
+            }
+            Err(err) => {
+                self.set_status(format!("弹出失败：{err}"), true);
+            }
+        }
+    }
+
+    /// 扫描并修复外置存储文件系统（Windows: chkdsk /f /x；Linux/UOS: fsck.vfat/fsck.exfat/e2fsck/ntfsfix）
+    pub fn repair_device(self: &Arc<Self>, device_id: String) {
+        let ctrl = Arc::clone(self);
+        thread::spawn(move || {
+            let Some(dev) = ctrl.find_cached_device(&device_id) else {
+                ctrl.set_status(format!("未找到设备 {device_id}"), true);
+                return;
+            };
+            if ctrl.is_device_busy(&dev.id) {
+                return;
+            }
+            ctrl.set_device_busy(&dev.id, Some("修复中..."));
+
+            // 修复前安全风控：若设备正处于活跃写入/落盘中，严禁直接卸载修复
+            let probe = ctrl.engine.probe_device_write(&dev, 300).unwrap_or_default();
+            if probe.is_active() {
+                ctrl.set_device_busy(&dev.id, None);
+                ctrl.set_status(
+                    format!(
+                        "{} 正在写入或落盘中（{}），请等待落盘完成后再执行扫描修复",
+                        dev.display_name,
+                        format_rate(probe.write_bytes_per_sec)
+                    ),
+                    true,
+                );
+                return;
+            }
+
+            ctrl.set_status(
+                format!("正在对 {} 执行文件系统扫描与修复，请勿拔出...", dev.display_name),
+                false,
             );
-            ctrl.set_device_busy(&dev.id, false);
+
+            let res = ctrl.engine.repair_device(&dev);
+            ctrl.set_device_busy(&dev.id, None);
 
             match res {
                 Ok(outcome) => {
-                    let msg = format!("[{}] {}", outcome.device_id, outcome.message);
-                    ctrl.set_status(msg.clone(), false);
-                    ctrl.notify_tray("unhold — 安全弹出成功", &msg, false);
-                    if let Ok(mut st) = ctrl.monitor_state.lock() {
-                        st.device_locks_open = false;
-                    }
-                    let ui_weak = ctrl.ui_weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = ui_weak.upgrade() {
-                            ui.set_show_device_locks(false);
-                        }
-                    });
                     ctrl.refresh_devices();
-                }
-                Err(UnholdError::ActiveWriteBlocked {
-                    write_bps,
-                    in_flight_io,
-                    scan,
-                }) => {
-                    if let Some(s) = scan {
-                        if let Ok(mut st) = ctrl.monitor_state.lock() {
-                            st.device_locks_open = true;
-                            st.user_collapsed_locks = false;
-                        }
-                        ctrl.apply_device_scan(&dev.id, *s, true);
+                    ctrl.set_status(outcome.summary.clone(), false);
+                    ctrl.notify_tray("unhold — 磁盘扫描修复", &outcome.summary, false);
+                    if !outcome.launched_external {
+                        let detail = if outcome.details.is_empty() {
+                            outcome.summary.clone()
+                        } else {
+                            format!("{}\n\n{}", outcome.summary, outcome.details)
+                        };
+                        ctrl.show_info_dialog("磁盘扫描修复结果", detail);
                     }
-                    let detail = format!(
-                        "检测到设备 {} 正在进行活跃磁盘写入！\n当前写入速率：{}，在途 I/O 队列：{}\n\n为防止文件系统损坏或数据丢失，已禁止一键强杀。请等待文件传输完成后再试。",
-                        dev.display_name,
-                        format_rate(write_bps),
-                        in_flight_io
-                    );
-                    ctrl.show_active_write_dialog("高危拦截：设备正在写入数据", detail);
-                    ctrl.notify_tray(
-                        "unhold — 写入高危拦截",
-                        &format!("{} 正在写入 ({})，已中止弹出", dev.display_name, format_rate(write_bps)),
+                }
+                Err(UnholdError::Busy { message, .. }) => {
+                    ctrl.set_status(
+                        format!("{message}，请先关闭占用程序后再修复"),
                         true,
                     );
-                    ctrl.set_status("高危拦截：检测到活跃写入流量，已中止弹出".into(), true);
-                }
-                Err(UnholdError::Busy { message, scan }) => {
-                    if let Some(s) = scan {
-                        if let Ok(mut st) = ctrl.monitor_state.lock() {
-                            st.device_locks_open = true;
-                            st.user_collapsed_locks = false;
-                        }
-                        ctrl.apply_device_scan(&dev.id, *s, true);
-                    }
-                    ctrl.set_status(message, true);
+                    ctrl.inspect_device(dev.id.clone());
                 }
                 Err(err) => {
-                    ctrl.set_status(format!("弹出失败：{err}"), true);
+                    ctrl.set_status(format!("扫描修复失败：{err}"), true);
                 }
             }
         });
@@ -637,6 +909,7 @@ impl AppController {
                             format_rate(write_bps),
                             in_flight_io
                         ),
+                        None,
                     );
                 }
                 Err(UnholdError::Busy { message, scan }) => {
@@ -735,16 +1008,34 @@ impl AppController {
         });
     }
 
-    fn set_device_busy(&self, dev_id: &str, busy: bool) {
+    fn is_device_busy(&self, dev_id: &str) -> bool {
+        let key = dev_id.to_ascii_uppercase();
+        self.busy_devices
+            .lock()
+            .map(|g| g.contains_key(&key))
+            .unwrap_or(false)
+    }
+
+    fn set_device_busy(&self, dev_id: &str, label: Option<&str>) {
         if let Ok(mut guard) = self.busy_devices.lock() {
-            if busy {
-                guard.insert(dev_id.to_ascii_uppercase());
+            let key = dev_id.to_ascii_uppercase();
+            if let Some(text) = label {
+                guard.insert(key, text.to_string());
             } else {
-                guard.remove(&dev_id.to_ascii_uppercase());
+                guard.remove(&key);
             }
         }
         if let (Ok(devs), Ok(probes)) = (self.devices.lock(), self.device_probes.lock()) {
             self.push_devices_to_ui(&devs, &probes);
+        }
+    }
+
+    fn update_single_probe(&self, id: &str, sample: IoProbeSample) {
+        if let Ok(mut probes) = self.device_probes.lock() {
+            probes.insert(id.to_string(), sample);
+            if let Ok(devs) = self.devices.lock() {
+                self.push_devices_to_ui(&devs, &probes);
+            }
         }
     }
 
@@ -761,7 +1052,7 @@ impl AppController {
         list: &[RemovableDevice],
         probes: &HashMap<String, IoProbeSample>,
     ) {
-        let busy_set = self
+        let busy_map = self
             .busy_devices
             .lock()
             .map(|g| g.clone())
@@ -769,8 +1060,8 @@ impl AppController {
         let ui_items: Vec<DeviceItem> = list
             .iter()
             .map(|d| {
-                let is_busy = busy_set.contains(&d.id.to_ascii_uppercase());
-                device_to_ui(d, probes.get(&d.id).copied(), is_busy)
+                let busy_label = busy_map.get(&d.id.to_ascii_uppercase()).cloned();
+                device_to_ui(d, probes.get(&d.id).copied(), busy_label.as_deref())
             })
             .collect();
         let ui_weak = self.ui_weak.clone();
@@ -846,14 +1137,30 @@ impl AppController {
         });
     }
 
-    fn show_active_write_dialog(&self, title: &str, detail: String) {
+    fn show_active_write_dialog(&self, title: &str, detail: String, device_id: Option<String>) {
         let title = title.to_string();
+        let dev_id = device_id.unwrap_or_default();
         let ui_weak = self.ui_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_dialog_mode(0);
                 ui.set_dialog_title(SharedString::from(title));
                 ui.set_dialog_detail(SharedString::from(detail));
+                ui.set_dialog_pending_device_id(SharedString::from(dev_id));
+                ui.set_dialog_visible(true);
+            }
+        });
+    }
+
+    fn show_info_dialog(&self, title: &str, detail: String) {
+        let title = title.to_string();
+        let ui_weak = self.ui_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_dialog_mode(4);
+                ui.set_dialog_title(SharedString::from(title));
+                ui.set_dialog_detail(SharedString::from(detail));
+                ui.set_dialog_pending_device_id(SharedString::default());
                 ui.set_dialog_visible(true);
             }
         });
@@ -872,7 +1179,11 @@ impl AppController {
     }
 }
 
-fn device_to_ui(d: &RemovableDevice, probe: Option<IoProbeSample>, busy: bool) -> DeviceItem {
+fn device_to_ui(
+    d: &RemovableDevice,
+    probe: Option<IoProbeSample>,
+    busy_label: Option<&str>,
+) -> DeviceItem {
     let mounts = d
         .mount_points
         .iter()
@@ -891,10 +1202,15 @@ fn device_to_ui(d: &RemovableDevice, probe: Option<IoProbeSample>, busy: bool) -
 
     let sample = probe.unwrap_or_default();
     let is_writing = sample.is_active();
+    let dirty_suffix = if sample.pending_dirty_bytes >= 1024 * 1024 {
+        format!(" · 待落盘 {}", format_bytes(sample.pending_dirty_bytes))
+    } else {
+        String::new()
+    };
     let write_rate_text = if sample.write_bytes_per_sec > 0 {
-        format_rate(sample.write_bytes_per_sec)
+        format!("{}{dirty_suffix}", format_rate(sample.write_bytes_per_sec))
     } else if sample.in_flight_io > 0 {
-        format!("队列 {}", sample.in_flight_io)
+        format!("队列 {}{dirty_suffix}", sample.in_flight_io)
     } else {
         String::new()
     };
@@ -912,7 +1228,9 @@ fn device_to_ui(d: &RemovableDevice, probe: Option<IoProbeSample>, busy: bool) -
         usage_ratio: d.usage_ratio(),
         write_rate_text: SharedString::from(write_rate_text),
         is_writing,
-        busy,
+        busy: busy_label.is_some(),
+        busy_label: SharedString::from(busy_label.unwrap_or("弹出中...")),
+        can_repair: d.kind != DeviceKind::OpticalDrive,
     }
 }
 

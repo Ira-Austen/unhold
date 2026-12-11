@@ -57,6 +57,24 @@ pub fn parse_sys_block_stat(content: &str) -> Option<(u64, u64)> {
     Some((sectors_written, in_flight))
 }
 
+/// 解析 `/proc/meminfo`，返回 `Dirty + Writeback` 待落盘脏页总字节数
+pub fn parse_proc_meminfo_dirty_bytes(content: &str) -> u64 {
+    let mut dirty_kb = 0u64;
+    let mut writeback_kb = 0u64;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Dirty:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                dirty_kb = kb;
+            }
+        } else if let Some(rest) = line.strip_prefix("Writeback:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                writeback_kb = kb;
+            }
+        }
+    }
+    dirty_kb.saturating_add(writeback_kb).saturating_mul(1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +115,14 @@ mod tests {
     fn parses_sys_block_stat_fields() {
         let sample = "   1200     45   98304    420    890     12  65536    910      3    500   1330";
         assert_eq!(parse_sys_block_stat(sample), Some((65536, 3)));
+    }
+
+    #[test]
+    fn parses_proc_meminfo_dirty_and_writeback() {
+        let sample = "MemTotal:       16384000 kB\nDirty:             12288 kB\nWriteback:          4096 kB\n";
+        assert_eq!(
+            parse_proc_meminfo_dirty_bytes(sample),
+            (12288 + 4096) * 1024
+        );
     }
 }
