@@ -1,5 +1,7 @@
 use std::sync::{Arc, Mutex};
 
+type TrayDevices = Arc<Mutex<Vec<(String, String)>>>;
+
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
     ShowMain,
@@ -11,7 +13,7 @@ pub enum TrayCommand {
 
 #[derive(Clone)]
 pub struct TrayHandle {
-    devices: Arc<Mutex<Vec<(String, String)>>>,
+    devices: TrayDevices,
     available: bool,
     #[cfg(windows)]
     hwnd_raw: Arc<std::sync::atomic::AtomicIsize>,
@@ -66,15 +68,16 @@ pub fn start_tray<F>(on_command: F) -> TrayHandle
 where
     F: Fn(TrayCommand) + Send + Sync + 'static,
 {
-    let devices: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let devices: TrayDevices = Arc::new(Mutex::new(Vec::new()));
 
     #[cfg(windows)]
     {
         let hwnd_raw = Arc::new(std::sync::atomic::AtomicIsize::new(0));
-        windows_impl::spawn(Arc::clone(&devices), Arc::clone(&hwnd_raw), on_command);
+        let available =
+            windows_impl::spawn(Arc::clone(&devices), Arc::clone(&hwnd_raw), on_command);
         TrayHandle {
             devices,
-            available: true,
+            available,
             hwnd_raw,
         }
     }
@@ -106,21 +109,20 @@ mod windows_impl {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::OnceLock;
     use std::thread;
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING,
-        NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+        NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, RegisterClassW,
-        SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_GRAYED,
-        MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_RBUTTONUP, WNDCLASSW,
+        DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED,
+        MF_SEPARATOR, MF_STRING, MSG, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+        WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
+    use windows::core::PCWSTR;
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     pub const WM_WAKE_EXISTING: u32 = WM_APP + 10;
@@ -131,7 +133,8 @@ mod windows_impl {
     const CMD_DEVICE_BASE: usize = 2000;
 
     struct TrayGlobalState {
-        devices: Arc<Mutex<Vec<(String, String)>>>,
+        devices: TrayDevices,
+        menu: Mutex<Vec<(String, String)>>,
         callback: Box<dyn Fn(TrayCommand) + Send + Sync>,
     }
 
@@ -177,10 +180,13 @@ mod windows_impl {
                         CMD_QUIT => (st.callback)(TrayCommand::Quit),
                         n if n >= CMD_DEVICE_BASE => {
                             let idx = n - CMD_DEVICE_BASE;
-                            if let Ok(devs) = st.devices.lock() {
-                                if let Some((dev_id, _)) = devs.get(idx) {
-                                    (st.callback)(TrayCommand::EjectDevice(dev_id.clone()));
-                                }
+                            let item = st
+                                .menu
+                                .lock()
+                                .ok()
+                                .and_then(|items| items.get(idx).cloned());
+                            if let Some((key, _)) = item {
+                                (st.callback)(TrayCommand::EjectDevice(key));
                             }
                         }
                         _ => {}
@@ -209,24 +215,25 @@ mod windows_impl {
             return;
         };
 
-        if let Some(st) = STATE.get() {
-            if let Ok(devs) = st.devices.lock() {
-                if devs.is_empty() {
-                    let label = wide("暂无可移动存储设备");
+        if let Some(st) = STATE.get()
+            && let Ok(devs) = st.devices.lock()
+        {
+            *st.menu.lock().unwrap() = devs.clone();
+            if devs.is_empty() {
+                let label = wide("暂无可移动存储设备");
+                unsafe {
+                    let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(label.as_ptr()));
+                }
+            } else {
+                for (idx, (_, name)) in devs.iter().enumerate() {
+                    let label = wide(format!("安全弹出：{name}"));
                     unsafe {
-                        let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(label.as_ptr()));
-                    }
-                } else {
-                    for (idx, (_, name)) in devs.iter().enumerate() {
-                        let label = wide(format!("安全弹出：{name}"));
-                        unsafe {
-                            let _ = AppendMenuW(
-                                hmenu,
-                                MF_STRING,
-                                CMD_DEVICE_BASE + idx,
-                                PCWSTR(label.as_ptr()),
-                            );
-                        }
+                        let _ = AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            CMD_DEVICE_BASE + idx,
+                            PCWSTR(label.as_ptr()),
+                        );
                     }
                 }
             }
@@ -295,11 +302,13 @@ mod windows_impl {
     }
 
     pub fn spawn<F: Fn(TrayCommand) + Send + Sync + 'static>(
-        devices: Arc<Mutex<Vec<(String, String)>>>,
+        devices: TrayDevices,
         hwnd_raw: Arc<std::sync::atomic::AtomicIsize>,
         cb: F,
-    ) {
+    ) -> bool {
+        let (ready, rx) = std::sync::mpsc::sync_channel(1);
         let _ = STATE.set(TrayGlobalState {
+            menu: Mutex::new(Vec::new()),
             devices,
             callback: Box::new(cb),
         });
@@ -333,11 +342,13 @@ mod windows_impl {
                 ) else {
                     return;
                 };
-                hwnd_raw.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
 
-                let icon = LoadIconW(Some(hinstance.into()), PCWSTR(1usize as *const u16))
-                    .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-                    .unwrap_or_default();
+                let icon = LoadIconW(
+                    Some(hinstance.into()),
+                    PCWSTR(std::ptr::without_provenance(1)),
+                )
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                .unwrap_or_default();
 
                 let mut tip = [0u16; 128];
                 let tip_src = wide("unhold（松手）— 外置存储安全弹出");
@@ -354,7 +365,14 @@ mod windows_impl {
                     szTip: tip,
                     ..Default::default()
                 };
-                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                    return;
+                }
+                hwnd_raw.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+                if ready.send(true).is_err() {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                    return;
+                }
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -362,6 +380,8 @@ mod windows_impl {
                     DispatchMessageW(&msg);
                 }
             });
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap_or(false)
     }
 }
 
@@ -420,9 +440,8 @@ mod linux_impl {
                 let nx = fx / fsize;
                 let ny = fy / fsize;
 
-                let in_triangle = ny >= 0.24
-                    && ny <= 0.56
-                    && (nx - 0.5).abs() <= (ny - 0.24) * 0.88;
+                let in_triangle =
+                    ny >= 0.24 && ny <= 0.56 && (nx - 0.5).abs() <= (ny - 0.24) * 0.88;
                 let in_bar = ny >= 0.65 && ny <= 0.76 && nx >= 0.24 && nx <= 0.76;
 
                 let idx = (y * s + x) * 4;
@@ -472,7 +491,7 @@ mod linux_impl {
     }
 
     pub struct UnholdKsniTray {
-        devices: Arc<Mutex<Vec<(String, String)>>>,
+        devices: TrayDevices,
         callback: Arc<dyn Fn(TrayCommand) + Send + Sync>,
         icons: Vec<ksni::Icon>,
     }
@@ -595,11 +614,11 @@ mod linux_impl {
     /// X11 XEmbed 系统托盘兜底（适配旧版 UOS 20 `dde-daemon` TrayManager、精简 X11 桌面、以及 pkexec root 会话）
     fn try_spawn_xembed_tray(cb: Arc<dyn Fn(TrayCommand) + Send + Sync>) -> bool {
         use x11rb::connection::Connection;
+        use x11rb::protocol::Event;
         use x11rb::protocol::xproto::{
             AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as _, CreateGCAux,
             CreateWindowAux, EventMask, ImageFormat, PropMode, WindowClass,
         };
-        use x11rb::protocol::Event;
         use x11rb::rust_connection::RustConnection;
         use x11rb::wrapper::ConnectionExt as _;
 
@@ -631,7 +650,11 @@ mod linux_impl {
             return false;
         };
 
-        let tray_owner = match conn.get_selection_owner(sel_atom).ok().and_then(|c| c.reply().ok()) {
+        let tray_owner = match conn
+            .get_selection_owner(sel_atom)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
             Some(reply) if reply.owner != x11rb::NONE => reply.owner,
             _ => return false,
         };
@@ -762,7 +785,7 @@ mod linux_impl {
     }
 
     pub fn spawn<F: Fn(TrayCommand) + Send + Sync + 'static>(
-        devices: Arc<Mutex<Vec<(String, String)>>>,
+        devices: TrayDevices,
         cb: F,
     ) -> (Option<ksni::blocking::Handle<UnholdKsniTray>>, bool) {
         let cb: Arc<dyn Fn(TrayCommand) + Send + Sync> = Arc::new(cb);

@@ -75,6 +75,7 @@ export component StyledInput inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder: "";
     callback accepted();
+    callback edited();
 
     height: 34px;
     border-radius: 7px;
@@ -113,6 +114,7 @@ export component StyledInput inherits Rectangle {
                 single-line: true;
                 selection-background-color: Theme.accent-soft;
                 selection-foreground-color: Theme.text-primary;
+                edited => { root.edited(); }
                 accepted => { root.accepted(); }
             }
         }

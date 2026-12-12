@@ -40,6 +40,7 @@ impl ThemeMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(default)]
     pub theme_mode: Option<ThemeMode>,
     /// 兼容旧版配置字段，加载后自动迁移为 `theme_mode`
     #[serde(skip_serializing)]
@@ -66,8 +67,12 @@ impl AppSettings {
     pub fn effective_theme_mode(&self) -> ThemeMode {
         if let Some(mode) = self.theme_mode {
             mode
-        } else if self.dark_mode == Some(true) {
-            ThemeMode::Dark
+        } else if let Some(dark) = self.dark_mode {
+            if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
         } else {
             ThemeMode::System
         }
@@ -80,14 +85,14 @@ impl AppSettings {
 
     pub fn load() -> Self {
         for path in candidate_paths() {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
-                    parsed.probe_ms = parsed.probe_ms.clamp(200, 3000);
-                    if parsed.theme_mode.is_none() {
-                        parsed.theme_mode = Some(parsed.effective_theme_mode());
-                    }
-                    return parsed;
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(mut parsed) = serde_json::from_str::<Self>(&raw)
+            {
+                parsed.probe_ms = parsed.probe_ms.clamp(200, 3000);
+                if parsed.theme_mode.is_none() {
+                    parsed.set_theme_mode(parsed.effective_theme_mode());
                 }
+                return parsed;
             }
         }
         Self::default()
@@ -111,10 +116,10 @@ impl AppSettings {
 fn candidate_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     // 1. 绿色便携优先：与主程序同目录
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            paths.push(dir.join("unhold.json"));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        paths.push(dir.join("unhold.json"));
     }
     // 2. 回落至用户态配置目录（免管理员 / 免 root）
     #[cfg(windows)]
@@ -135,4 +140,34 @@ fn candidate_paths() -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_theme_roundtrip() {
+        for (raw, expected) in [
+            (r#"{"dark_mode":true}"#, ThemeMode::Dark),
+            (r#"{"dark_mode":false}"#, ThemeMode::Light),
+            (
+                r#"{"dark_mode":true,"theme_mode":"light"}"#,
+                ThemeMode::Light,
+            ),
+            (r#"{"theme_mode":"dark"}"#, ThemeMode::Dark),
+            ("{}", ThemeMode::System),
+        ] {
+            let mut settings: AppSettings = serde_json::from_str(raw).unwrap();
+            assert_eq!(settings.effective_theme_mode(), expected);
+            settings.set_theme_mode(settings.effective_theme_mode());
+            let saved = serde_json::to_string(&settings).unwrap();
+            assert!(!saved.contains("dark_mode"));
+            assert_eq!(
+                serde_json::from_str::<AppSettings>(&saved)
+                    .unwrap()
+                    .effective_theme_mode(),
+                expected
+            );
+        }
+    }
 }

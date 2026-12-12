@@ -62,13 +62,13 @@ fn sync_native_window_theme(app: &AppWindow, mode: ThemeMode, system_hint: Optio
 fn apply_windows_titlebar_theme(win: &slint::winit_030::winit::window::Window, dark: bool) {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
-    use windows::core::{s, w};
     use windows::Win32::Foundation::{FreeLibrary, HWND, RECT};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER,
+        GetWindowRect, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetWindowPos,
     };
+    use windows::core::{s, w};
 
     let hwnd = match win.window_handle() {
         Ok(handle) => match handle.as_raw() {
@@ -78,8 +78,7 @@ fn apply_windows_titlebar_theme(win: &slint::winit_030::winit::window::Window, d
         Err(_) => return,
     };
 
-    type DwmSetWindowAttributeFn =
-        unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+    type DwmSetWindowAttributeFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
 
     unsafe {
         // 动态加载 dwmapi.dll，确保 Windows 7 上零静态导入风险
@@ -166,11 +165,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && !is_elevated_relaunch
         && !start_minimized
         && system::supports_admin_relaunch()
+        && system::relaunch_as_admin(false).is_ok()
     {
-        if system::relaunch_as_admin(false).is_ok() {
-            #[cfg(windows)]
-            return Ok(());
-        }
+        #[cfg(windows)]
+        return Ok(());
     }
 
     // 单实例锁：二次启动直接唤起已有实例；提权重启时等待旧实例退出后无缝接管
@@ -228,16 +226,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ctrl_win.set_active_tab(1);
                     ctrl_win.scan_file_path(path_str);
                 }
-                WindowEvent::ThemeChanged(new_theme) => {
-                    if ctrl_win.theme_mode() == ThemeMode::System {
-                        let is_dark = *new_theme == WinitTheme::Dark;
-                        let w = weak.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = w.upgrade() {
-                                sync_native_window_theme(&ui, ThemeMode::System, Some(is_dark));
-                            }
-                        });
-                    }
+                WindowEvent::ThemeChanged(new_theme)
+                    if ctrl_win.theme_mode() == ThemeMode::System =>
+                {
+                    let is_dark = *new_theme == WinitTheme::Dark;
+                    let w = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = w.upgrade() {
+                            sync_native_window_theme(&ui, ThemeMode::System, Some(is_dark));
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -337,6 +335,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let c = Arc::clone(&ctrl);
+        let edit = Arc::clone(&ctrl);
+        app.on_file_edited(move || edit.invalidate_file_scan());
         app.on_scan_file_path(move |p| c.scan_file_path(p.to_string()));
     }
     {
@@ -347,26 +347,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let c = Arc::clone(&ctrl);
-        app.on_release_window(move |pid| {
-            c.release_entry_by_pid(pid as u32, ReleaseAction::CloseExplorerWindow)
+        app.on_release_window(move |pid, batch| {
+            c.release_entry_by_pid(batch, pid as u32, ReleaseAction::CloseExplorerWindow)
         });
     }
     {
         let c = Arc::clone(&ctrl);
-        app.on_release_graceful(move |pid| {
-            c.release_entry_by_pid(pid as u32, ReleaseAction::GracefulClose)
+        app.on_release_graceful(move |pid, batch| {
+            c.release_entry_by_pid(batch, pid as u32, ReleaseAction::GracefulClose)
         });
     }
     {
         let c = Arc::clone(&ctrl);
-        app.on_release_handle(move |pid| {
-            c.release_entry_by_pid(pid as u32, ReleaseAction::CloseHandleOnly)
+        app.on_release_handle(move |pid, batch| {
+            c.release_entry_by_pid(batch, pid as u32, ReleaseAction::CloseHandleOnly)
         });
     }
     {
         let c = Arc::clone(&ctrl);
-        app.on_release_force_kill(move |pid| {
-            c.release_entry_by_pid(pid as u32, ReleaseAction::ForceTerminate)
+        app.on_release_force_kill(move |pid, batch| {
+            c.release_entry_by_pid(batch, pid as u32, ReleaseAction::ForceTerminate)
         });
     }
     {
@@ -482,12 +482,10 @@ mod single_instance {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use std::time::Duration;
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{
-            GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM,
-        };
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
         use windows::Win32::System::Threading::CreateMutexW;
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+        use windows::core::PCWSTR;
 
         fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
             s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
@@ -518,11 +516,11 @@ mod single_instance {
             }
 
             let class_name = wide("unhold_wake_window");
-            if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) } {
-                if !hwnd.0.is_null() {
-                    unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_APP + 10, WPARAM(0), LPARAM(0));
-                    }
+            if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) }
+                && !hwnd.0.is_null()
+            {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP + 10, WPARAM(0), LPARAM(0));
                 }
             }
             return InstanceStatus::AlreadyRunning;

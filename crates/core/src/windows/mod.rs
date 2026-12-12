@@ -113,15 +113,11 @@ pub(crate) fn from_wide_null(buf: &[u16]) -> String {
 
 /// 标准化盘符字符串，如 "E:\\" / "e:" -> "E:"
 pub(crate) fn extract_drive_id(input: &str) -> Option<String> {
-    let clean = input.trim().trim_start_matches(r"\\?\").trim_start_matches(r"\\.\");
-    let bytes = clean.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
-    } else if bytes.len() == 1 && bytes[0].is_ascii_alphabetic() {
-        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
-    } else {
-        None
-    }
+    let clean = input
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .trim_start_matches(r"\\.\");
+    crate::normalize_drive_query(clean)
 }
 
 /// 将 "E:" 转换为卷设备路径 "\\\\.\\E:"

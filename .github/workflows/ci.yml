@@ -24,12 +24,10 @@ jobs:
           - arch: x64
             target: x86_64-pc-windows-msvc
             thunk_dir: x64
-            extra_flags: ""
             run_tests: true
           - arch: x86
             target: i686-pc-windows-msvc
             thunk_dir: x86
-            extra_flags: "-C link-arg=/SAFESEH:NO"
             run_tests: false
     steps:
       - uses: actions/checkout@v4
@@ -60,29 +58,25 @@ jobs:
 
       - name: Run workspace tests (x64)
         if: matrix.run_tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Win7-compatible Release binaries (${{ matrix.arch }})
         shell: pwsh
-        run: |
-          # 使用 MSVC link.exe 配合 YY_Thunks_for_Win7.obj，使 .obj thunk 优先覆盖高版本 API 导入表
-          $flags = "-C linker=link.exe -C target-feature=+crt-static -C link-arg=$env:YY_THUNK_OBJ ${{ matrix.extra_flags }}".Trim()
-          $env:RUSTFLAGS = $flags
-          Write-Host "RUSTFLAGS=$env:RUSTFLAGS"
-          cargo build --release --workspace --target ${{ matrix.target }}
+        run: ./packaging/windows/build-win7.ps1 -Arch ${{ matrix.arch }} -YyThunksObj $env:YY_THUNK_OBJ
 
       - name: Package Windows portable artifacts
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/unhold.exe" "dist/unhold-windows-${{ matrix.arch }}.exe"
-          Copy-Item "target/${{ matrix.target }}/release/unhold-cli.exe" "dist/unhold-cli-windows-${{ matrix.arch }}.exe"
-          Get-ChildItem dist | Format-Table Name, Length
+          $dir = "dist/windows-${{ matrix.arch }}"
+          & "$dir/unhold-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "CLI 启动失败" }
+          Compress-Archive -LiteralPath "$dir/unhold.exe", "$dir/unhold-cli.exe" -DestinationPath "dist/unhold-windows-${{ matrix.arch }}.zip" -Force
 
       - uses: actions/upload-artifact@v4
         with:
           name: unhold-windows-${{ matrix.arch }}
-          path: dist/
+          path: dist/unhold-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
 
   linux-glibc228:
     name: Linux (${{ matrix.arch_label }}, glibc 2.28)
@@ -116,21 +110,31 @@ jobs:
         with:
           key: linux-glibc228-${{ matrix.arch_label }}
 
-      - name: Run core unit tests (x86_64)
+      - name: Run workspace tests (x86_64)
         if: matrix.run_tests
-        run: cargo test -p unhold-core
+        run: cargo test --workspace --locked
 
       - name: Build Linux portable tarball (${{ matrix.arch_label }}, glibc 2.28)
         run: bash packaging/linux/build-portable.sh 0.1.0 --target ${{ matrix.target }} --glibc 2.28 --arch-label ${{ matrix.arch_label }}
 
       - name: Verify ELF architecture & GLIBC symbol ceiling (<= 2.28)
         run: |
-          BIN="target/${{ matrix.target }}/release/unhold"
-          file "$BIN"
-          echo "Required GLIBC versions:"
-          readelf -sW "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu || true
-          echo "Dynamic libraries (DT_NEEDED):"
-          readelf -d "$BIN" | grep NEEDED || true
+          set -euo pipefail
+          export LC_ALL=C
+          limit=2.28
+          for bin in target/${{ matrix.target }}/release/{unhold,unhold-cli}; do
+            file "$bin"
+            if ! highest=$(readelf -sW "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | cut -d_ -f2 | sort -Vu | tail -n 1); then
+              echo "无法读取 $bin 的 GLIBC 版本需求" >&2
+              exit 1
+            fi
+            echo "$bin requires GLIBC $highest"
+            if [[ -z "$highest" ]] || ! printf '%s\n' "$highest" "$limit" | sort -VC; then
+              echo "$bin 超出 GLIBC $limit 上限或版本未知" >&2
+              exit 1
+            fi
+            readelf -d "$bin" | grep NEEDED
+          done
 
       - uses: actions/upload-artifact@v4
         with:

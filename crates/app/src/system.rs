@@ -104,21 +104,21 @@ pub fn is_system_dark_mode() -> bool {
 
 #[cfg(windows)]
 mod windows_impl {
-    use std::ffi::{c_void, OsStr};
+    use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE};
     use windows::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
-        REG_OPEN_CREATE_OPTIONS, REG_SZ, REG_VALUE_TYPE,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+        REG_OPEN_CREATE_OPTIONS, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+    use windows::core::PCWSTR;
 
     const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE_NAME: &str = "unhold";
@@ -199,21 +199,14 @@ mod windows_impl {
             }
 
             let res = if enabled {
-                let exe = std::env::current_exe()
-                    .map_err(|e| format!("获取程序路径失败: {e}"))?;
+                let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败: {e}"))?;
                 let cmd = format!("\"{}\" --minimized", exe.display());
                 let cmd_wide = wide(cmd);
                 let bytes = std::slice::from_raw_parts(
                     cmd_wide.as_ptr() as *const u8,
                     cmd_wide.len() * std::mem::size_of::<u16>(),
                 );
-                let err = RegSetValueExW(
-                    hkey,
-                    PCWSTR(name.as_ptr()),
-                    None,
-                    REG_SZ,
-                    Some(bytes),
-                );
+                let err = RegSetValueExW(hkey, PCWSTR(name.as_ptr()), None, REG_SZ, Some(bytes));
                 if err == ERROR_SUCCESS {
                     Ok(())
                 } else {
@@ -361,9 +354,8 @@ mod linux_impl {
 
     /// 通过 pkexec 弹出国产桌面（UOS / 银河麒麟）图形密码框，显式透传 DISPLAY/XAUTHORITY/WAYLAND_DISPLAY
     pub fn relaunch_as_admin(minimized: bool) -> Result<(), String> {
-        let pkexec = find_pkexec().ok_or_else(|| {
-            "系统未安装 pkexec，无法以管理员权限启动".to_string()
-        })?;
+        let pkexec =
+            find_pkexec().ok_or_else(|| "系统未安装 pkexec，无法以管理员权限启动".to_string())?;
         let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
 
         let mut env_pairs: Vec<String> = vec!["SLINT_BACKEND=winit-software".into()];

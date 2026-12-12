@@ -58,6 +58,7 @@ export component AppWindow inherits Window {
 
     // 外置设备数据
     in-out property <[DeviceItem]> devices;
+    in-out property <string> selected-device-label;
     in-out property <string> selected-device-id: "";
     in-out property <bool> show-device-locks: false;
     in-out property <[LockRow]> device-lock-rows;
@@ -95,11 +96,13 @@ export component AppWindow inherits Window {
     callback wait-and-eject-device(string);
     callback repair-device(string, bool);
     callback scan-file-path(string);
+    callback file-edited();
+    property <int> pending-batch;
     callback delete-target-path(string, bool);
-    callback release-window(int);
-    callback release-graceful(int);
-    callback release-handle(int);
-    callback release-force-kill(int);
+    callback release-window(int, int);
+    callback release-graceful(int, int);
+    callback release-handle(int, int);
+    callback release-force-kill(int, int);
     callback request-deep-scan(bool);
     callback tab-changed(int);
     callback device-locks-closed();
@@ -288,7 +291,7 @@ export component AppWindow inherits Window {
                                 root.dialog-mode = 3;
                                 root.dialog-pending-device-id = id;
                                 root.dialog-title = "选择磁盘扫描修复模式";
-                                root.dialog-detail = "目标设备：" + name + "\n\n• 快速修复（推荐）：跳过耗时的深度索引/坏道扫描，快速清理脏标志并修复常见目录错误（Windows NTFS 启用 /i /c，Linux 启用批量写与日志回放）。\n• 完整修复：执行完整文件系统逻辑结构校验。\n\n期间会暂时卸载分区，请勿拔出设备，完成后自动恢复挂载。";
+                                root.dialog-detail = "将检查并尝试修复 " + name + "\n\n• 快速修复会在支持的文件系统上减少检查项。\n• 完整修复会执行更全面的检查。部分文件系统的两种模式相同。\n\n请先保存工作并关闭相关程序。修复可能暂时卸载分区，完成前请勿拔出设备。";
                                 root.dialog-visible = true;
                             }
                         }
@@ -313,7 +316,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: "占用进程 · " + root.selected-device-id;
+                        text: "占用进程 · " + root.selected-device-label;
                         color: Theme.text-primary;
                         font-size: 14px;
                         font-weight: 700;
@@ -343,12 +346,13 @@ export component AppWindow inherits Window {
                     summary-text: root.device-lock-summary;
                     inaccessible-count: root.device-inaccessible-count;
                     is-elevated: root.is-elevated;
-                    release-window(pid) => { root.release-window(pid); }
-                    release-graceful(pid) => { root.release-graceful(pid); }
-                    release-handle(pid) => { root.release-handle(pid); }
-                    release-kill-request(pid, name, risk) => {
+                    release-window(pid, batch) => { root.release-window(pid, batch); }
+                    release-graceful(pid, batch) => { root.release-graceful(pid, batch); }
+                    release-handle(pid, batch) => { root.release-handle(pid, batch); }
+                    release-kill-request(pid, name, risk, batch) => {
                         root.dialog-mode = 1;
                         root.dialog-pending-pid = pid;
+                        root.pending-batch = batch;
                         root.dialog-title = "确认强制结束进程？";
                         root.dialog-detail = "即将强制结束 " + name + " (PID " + pid + ")，未保存的数据可能会丢失。";
                         root.dialog-visible = true;
@@ -386,6 +390,7 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             placeholder: "例如：E:\\文档.docx 或 /media/usb/file";
                             text <=> root.target-file-path;
+                            edited => { root.file-edited(); root.file-has-scanned = false; }
                             accepted => { root.scan-file-path(root.target-file-path); }
                         }
                         ActionButton {
@@ -438,7 +443,7 @@ export component AppWindow inherits Window {
                         horizontal-alignment: center;
                     }
                     Text {
-                        text: "自动识别占用进程，支持温和关闭、断开句柄或安全移入回收站";
+                        text: "查看占用进程，尝试温和关闭程序，或将文件移入回收站";
                         color: Theme.text-secondary;
                         font-size: 12px;
                         horizontal-alignment: center;
@@ -452,12 +457,13 @@ export component AppWindow inherits Window {
                 summary-text: root.file-lock-summary;
                 inaccessible-count: root.file-inaccessible-count;
                 is-elevated: root.is-elevated;
-                release-window(pid) => { root.release-window(pid); }
-                release-graceful(pid) => { root.release-graceful(pid); }
-                release-handle(pid) => { root.release-handle(pid); }
-                release-kill-request(pid, name, risk) => {
+                release-window(pid, batch) => { root.release-window(pid, batch); }
+                release-graceful(pid, batch) => { root.release-graceful(pid, batch); }
+                release-handle(pid, batch) => { root.release-handle(pid, batch); }
+                release-kill-request(pid, name, risk, batch) => {
                     root.dialog-mode = 1;
                     root.dialog-pending-pid = pid;
+                    root.pending-batch = batch;
                     root.dialog-title = "确认强制结束进程？";
                     root.dialog-detail = "即将强制结束 " + name + " (PID " + pid + ")，未保存的数据可能会丢失。";
                     root.dialog-visible = true;
@@ -651,7 +657,7 @@ export component AppWindow inherits Window {
         cancel => { root.dialog-visible = false; }
         confirm-force-kill(pid) => {
             root.dialog-visible = false;
-            root.release-force-kill(pid);
+            root.release-force-kill(pid, root.pending-batch);
         }
         confirm-permanent-delete(path) => {
             root.dialog-visible = false;

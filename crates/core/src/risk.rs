@@ -47,6 +47,7 @@ const SYSTEM_CRITICAL_NAMES: &[&str] = &[
 const EXPLORER_LIKE_NAMES: &[&str] = &[
     "explorer.exe",
     "dde-file-manager",
+    "dde-file-manage", // /proc/<pid>/comm 可能只保留前 15 个字节
     "peony",
     "nautilus",
     "dolphin",
@@ -80,10 +81,12 @@ pub fn assess_entry_risk(
     if process_write_bps > 0 {
         return RiskLevel::ActiveWrite;
     }
-    if access_mode == AccessMode::Write && (device_write_bps > 0 || in_flight_io > 0) {
+    if matches!(access_mode, AccessMode::Write | AccessMode::Unknown)
+        && (device_write_bps > 0 || in_flight_io > 0)
+    {
         return RiskLevel::ActiveWrite;
     }
-    if access_mode == AccessMode::Write || is_system_critical {
+    if matches!(access_mode, AccessMode::Write | AccessMode::Unknown) || is_system_critical {
         return RiskLevel::Caution;
     }
     RiskLevel::Safe
@@ -91,7 +94,11 @@ pub fn assess_entry_risk(
 
 /// 为占用条目推荐最温和且安全的释放动作
 pub fn recommended_action(entry: &LockEntry) -> Option<ReleaseAction> {
-    if entry.risk == RiskLevel::ActiveWrite {
+    if entry.risk == RiskLevel::ActiveWrite
+        || entry.access_mode == AccessMode::Unknown
+        || entry.started_at.is_none()
+        || !entry.is_current_user
+    {
         // 活跃写入期间禁止推荐自动释放
         return None;
     }
@@ -123,11 +130,12 @@ pub fn build_process_tree(entries: &[LockEntry]) -> Vec<ProcessTreeRow<'_>> {
     let mut roots: Vec<usize> = Vec::new();
 
     for (idx, entry) in entries.iter().enumerate() {
-        if let Some(ppid) = entry.ppid {
-            if ppid != entry.pid && by_pid.contains_key(&ppid) {
-                children.entry(ppid).or_default().push(idx);
-                continue;
-            }
+        if let Some(ppid) = entry.ppid
+            && ppid != entry.pid
+            && by_pid.contains_key(&ppid)
+        {
+            children.entry(ppid).or_default().push(idx);
+            continue;
         }
         roots.push(idx);
     }
@@ -178,9 +186,16 @@ pub fn build_process_tree(entries: &[LockEntry]) -> Vec<ProcessTreeRow<'_>> {
 mod tests {
     use super::*;
 
-    fn dummy_entry(pid: u32, ppid: Option<u32>, name: &str, mode: AccessMode, risk: RiskLevel) -> LockEntry {
+    fn dummy_entry(
+        pid: u32,
+        ppid: Option<u32>,
+        name: &str,
+        mode: AccessMode,
+        risk: RiskLevel,
+    ) -> LockEntry {
         LockEntry {
             pid,
+            started_at: Some(1),
             ppid,
             name: name.to_string(),
             exe_path: None,
@@ -197,6 +212,14 @@ mod tests {
 
     #[test]
     fn risk_assessment_blocks_active_writes() {
+        assert_eq!(
+            assess_entry_risk(AccessMode::Unknown, 0, 0, 0, false),
+            RiskLevel::Caution
+        );
+        assert_eq!(
+            AccessMode::ReadOnly.merge(AccessMode::Unknown),
+            AccessMode::Unknown
+        );
         assert_eq!(
             assess_entry_risk(AccessMode::Write, 1024, 0, 0, false),
             RiskLevel::ActiveWrite
@@ -225,16 +248,37 @@ mod tests {
 
     #[test]
     fn explorer_gets_close_window_recommendation() {
-        let e = dummy_entry(100, None, "explorer.exe", AccessMode::WorkingDir, RiskLevel::Caution);
+        let e = dummy_entry(
+            100,
+            None,
+            "explorer.exe",
+            AccessMode::WorkingDir,
+            RiskLevel::Caution,
+        );
         assert!(e.is_system_critical);
-        assert_eq!(recommended_action(&e), Some(ReleaseAction::CloseExplorerWindow));
+        assert_eq!(
+            recommended_action(&e),
+            Some(ReleaseAction::CloseExplorerWindow)
+        );
     }
 
     #[test]
     fn process_tree_orders_parents_and_children() {
         let entries = vec![
-            dummy_entry(200, Some(100), "child.exe", AccessMode::ReadOnly, RiskLevel::Safe),
-            dummy_entry(100, None, "parent.exe", AccessMode::Write, RiskLevel::ActiveWrite),
+            dummy_entry(
+                200,
+                Some(100),
+                "child.exe",
+                AccessMode::ReadOnly,
+                RiskLevel::Safe,
+            ),
+            dummy_entry(
+                100,
+                None,
+                "parent.exe",
+                AccessMode::Write,
+                RiskLevel::ActiveWrite,
+            ),
         ];
         let tree = build_process_tree(&entries);
         assert_eq!(tree.len(), 2);

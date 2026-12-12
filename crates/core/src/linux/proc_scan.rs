@@ -18,7 +18,19 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
         .map(|p| fs::canonicalize(&p).unwrap_or(p))
         .collect();
 
+    // 没有挂载点时无需遍历 /proc。设备写入仍由核心层独立采样。
     if prefixes.is_empty() {
+        return Ok(ScanResult {
+            target: target.display_label(),
+            probe_error: None,
+            entries: Vec::new(),
+            device_write_bps: 0,
+            in_flight_io: 0,
+            inaccessible_process_count: 0,
+            scan_duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+    if !matches!(target, LockTarget::Device(_)) && prefixes.iter().any(|p| !p.exists()) {
         return Err(UnholdError::NotFound(target.display_label()));
     }
 
@@ -27,8 +39,8 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     let mut inaccessible_process_count = 0u32;
     let mut entries = Vec::new();
 
-    let proc_dir = fs::read_dir("/proc")
-        .map_err(|e| UnholdError::System(format!("读取 /proc 失败: {e}")))?;
+    let proc_dir =
+        fs::read_dir("/proc").map_err(|e| UnholdError::System(format!("读取 /proc 失败: {e}")))?;
 
     for dir_entry in proc_dir.flatten() {
         let fname = dir_entry.file_name();
@@ -43,7 +55,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
         let proc_uid = fs::metadata(&pid_dir).map(|m| m.uid()).ok();
         let is_current_user = proc_uid == Some(current_uid);
 
-        // 1. 权限快筛：尝试打开 fd 目录；返回 EACCES 且非本用户则计入跳过数
+        // 同一用户的进程也可能拒绝访问，统一计入跳过数。
         let fd_dir = pid_dir.join("fd");
         let fd_iter = match fs::read_dir(&fd_dir) {
             Ok(it) => Some(it),
@@ -81,7 +93,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                 let mode = fd_str
                     .to_str()
                     .and_then(|s| read_fdinfo_mode(&pid_dir.join("fdinfo").join(s)))
-                    .unwrap_or(AccessMode::ReadOnly);
+                    .unwrap_or(AccessMode::Unknown);
 
                 access_mode = Some(merge_opt(access_mode, mode));
                 push_path(&mut locked_paths, &mut seen_paths, link_target);
@@ -121,15 +133,18 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("pid-{pid}"));
-        let ppid = fs::read_to_string(pid_dir.join("stat"))
-            .ok()
-            .and_then(|s| parse_proc_stat_ppid(&s));
+        let stat = fs::read_to_string(pid_dir.join("stat")).ok();
+        let ppid = stat.as_deref().and_then(parse_proc_stat_ppid);
+        let started_at = stat
+            .as_deref()
+            .and_then(crate::linux_parsers::parse_proc_stat_start_time);
         let exe_path = fs::read_link(pid_dir.join("exe")).ok();
         let is_critical = is_system_critical_process(&name, pid);
         let risk = assess_entry_risk(final_mode, 0, 0, 0, is_critical);
 
         entries.push(LockEntry {
             pid,
+            started_at,
             ppid,
             name,
             exe_path,
@@ -144,17 +159,17 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
         });
     }
 
-    // 仅对实际持有写入句柄 (AccessMode::Write) 的进程采样 /proc/<pid>/io，
+    // 仅对有写权限或权限未知的进程采样 /proc/<pid>/io，
     // 防止只读/目录停留进程（如 dde-file-manager 写系统盘缓存）被误判为正在写入 U 盘
-    let write_entries: Vec<LockEntry> = entries
+    let write_entries: Vec<u32> = entries
         .iter()
-        .filter(|e| e.access_mode == AccessMode::Write)
-        .cloned()
+        .filter(|e| matches!(e.access_mode, AccessMode::Write | AccessMode::Unknown))
+        .map(|e| e.pid)
         .collect();
     if !write_entries.is_empty() {
         let rates = sample_proc_io_write_bps(&write_entries, 120);
         for e in &mut entries {
-            if e.access_mode == AccessMode::Write {
+            if matches!(e.access_mode, AccessMode::Write | AccessMode::Unknown) {
                 if let Some(&bps) = rates.get(&e.pid) {
                     e.write_bytes_per_sec = bps;
                     e.risk = assess_entry_risk(e.access_mode, bps, 0, 0, e.is_system_critical);
@@ -174,6 +189,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
 
     Ok(ScanResult {
         target: target.display_label(),
+        probe_error: None,
         entries,
         device_write_bps,
         in_flight_io: 0,
@@ -209,11 +225,11 @@ fn read_fdinfo_mode(path: &Path) -> Option<AccessMode> {
     parse_fdinfo_flags(&content)
 }
 
-fn sample_proc_io_write_bps(entries: &[LockEntry], duration_ms: u64) -> HashMap<u32, u64> {
+fn sample_proc_io_write_bps(entries: &[u32], duration_ms: u64) -> HashMap<u32, u64> {
     let mut first = HashMap::new();
-    for e in entries {
-        if let Some(wb) = read_proc_io_write_bytes(e.pid) {
-            first.insert(e.pid, wb);
+    for &pid in entries {
+        if let Some(wb) = read_proc_io_write_bytes(pid) {
+            first.insert(pid, wb);
         }
     }
     if first.is_empty() {

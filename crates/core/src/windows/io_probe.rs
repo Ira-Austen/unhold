@@ -1,10 +1,9 @@
 use crate::model::{IoProbeSample, RemovableDevice, UnholdError};
-use crate::windows::{extract_drive_id, to_wide_null, volume_device_path, OwnedHandle};
+use crate::windows::{OwnedHandle, extract_drive_id, to_wide_null, volume_device_path};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -12,8 +11,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
 use windows::Win32::System::Threading::{
-    GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessIoCounters, IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::core::PCWSTR;
 
 /// 采样指定可移动设备在 duration_ms 内的写入速率与队列深度
 pub fn probe_device_write(
@@ -24,30 +24,18 @@ pub fn probe_device_write(
     let target_paths = candidate_perf_paths(device);
 
     let first = target_paths.iter().find_map(|p| query_disk_perf(p));
-    let Some((path_used, bytes1, queue1)) = first else {
-        // 某些读卡器/虚拟卷不支持 IOCTL_DISK_PERFORMANCE，安全降级返回 0 而非中断流程
-        return Ok(IoProbeSample {
-            write_bytes_per_sec: 0,
-            in_flight_io: 0,
-            sample_duration_ms: dur,
-            pending_dirty_bytes: 0,
-        });
-    };
+    let (path_used, bytes1, queue1) =
+        first.ok_or_else(|| UnholdError::Unsupported("无法读取设备写入计数器".into()))?;
 
     let start = Instant::now();
     thread::sleep(Duration::from_millis(dur));
     let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
 
-    let Some((_, bytes2, queue2)) = query_disk_perf(&path_used) else {
-        return Ok(IoProbeSample {
-            write_bytes_per_sec: 0,
-            in_flight_io: queue1 as u64,
-            sample_duration_ms: elapsed_ms,
-            pending_dirty_bytes: 0,
-        });
-    };
-
-    let delta_bytes = bytes2.saturating_sub(bytes1);
+    let (_, bytes2, queue2) = query_disk_perf(&path_used)
+        .ok_or_else(|| UnholdError::System("设备写入复查失败".into()))?;
+    let delta_bytes = bytes2
+        .checked_sub(bytes1)
+        .ok_or_else(|| UnholdError::System("设备计数器已重置".into()))?;
     let write_bps = delta_bytes.saturating_mul(1000) / elapsed_ms;
     // QueueDepth 包含读请求与瞬时刷盘队列：仅当有实际写速率，或采样首尾均持续挂起队列时才上报
     let in_flight_io = if write_bps > 0 || (queue1 > 0 && queue2 > 0) {
@@ -77,10 +65,10 @@ fn candidate_perf_paths(device: &RemovableDevice) -> Vec<String> {
             }
         }
     }
-    if let Some(ref blk) = device.block_device {
-        if !paths.contains(blk) {
-            paths.push(blk.clone());
-        }
+    if let Some(ref blk) = device.block_device
+        && !paths.contains(blk)
+    {
+        paths.push(blk.clone());
     }
     paths
 }
@@ -105,12 +93,8 @@ fn query_disk_perf(device_path: &str) -> Option<(String, u64, u32)> {
             None,
         )
     };
-    if ok.is_ok() {
-        let written = if perf.BytesWritten < 0 {
-            0
-        } else {
-            perf.BytesWritten as u64
-        };
+    if ok.is_ok() && returned as usize >= std::mem::size_of::<DISK_PERFORMANCE>() {
+        let written = u64::try_from(perf.BytesWritten).ok()?;
         Some((device_path.to_string(), written, perf.QueueDepth))
     } else {
         None
@@ -145,10 +129,9 @@ pub(crate) fn sample_processes_write_bps(pids: &[u32], duration_ms: u64) -> Hash
         if let Some(h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
             .ok()
             .and_then(OwnedHandle::new)
+            && let Some(w1) = read_process_write_bytes(&h)
         {
-            if let Some(w1) = read_process_write_bytes(&h) {
-                handles.push((pid, h, w1));
-            }
+            handles.push((pid, h, w1));
         }
     }
 

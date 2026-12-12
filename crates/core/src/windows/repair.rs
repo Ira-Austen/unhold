@@ -3,15 +3,15 @@ use crate::windows::{extract_drive_id, from_wide_null, to_wide_null};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use windows::core::PCWSTR;
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::PCWSTR;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -51,7 +51,8 @@ pub fn repair_device(device: &RemovableDevice, fast: bool) -> Result<RepairOutco
         "完整修复 (/f /x)"
     };
 
-    if is_current_process_elevated() {
+    let external = !is_current_process_elevated();
+    let (code, details) = if !external {
         // 使用 chcp 65001 确保中文 Windows 下的 chkdsk 输出为标准 UTF-8
         let cmdline = format!("chcp 65001 >nul && chkdsk.exe {chkdsk_args}");
         let output = Command::new("cmd.exe")
@@ -71,58 +72,56 @@ pub fn repair_device(device: &RemovableDevice, fast: bool) -> Result<RepairOutco
         }
 
         let details = compact_lines(&combined, 10);
-        // chkdsk 返回码：0 = 无错误，2 = 已执行清理/修复，3 = 无法检查或仍存在未修复错误
-        if code == 0 || code == 2 {
-            let summary = if code == 0 {
-                format!("已完成 {drive_id} {mode_label}，文件系统正常")
-            } else {
-                format!("已完成 {drive_id} {mode_label}，错误已修复")
-            };
-            Ok(RepairOutcome {
-                device_id: device.id.clone(),
-                repaired: true,
-                launched_external: false,
-                summary,
-                details,
-            })
-        } else {
-            Err(UnholdError::System(if details.is_empty() {
-                format!("chkdsk 返回错误码 {code}，请确认设备未被高权限进程锁定后重试")
-            } else {
-                format!("chkdsk 返回状态码 {code}：\n{details}")
-            }))
-        }
+        (code, details)
     } else {
-        // 普通用户下弹出一次 UAC，打开可见控制台窗口执行 chkdsk 并等待用户查看结果
         let verb = to_wide_null("runas");
-        let file = to_wide_null("cmd.exe");
-        let params = to_wide_null(format!(
-            "/K title unhold 磁盘修复 ({drive_id}) && chkdsk.exe {chkdsk_args}"
-        ));
-        let ret = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(file.as_ptr()),
-                PCWSTR(params.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
+        let file = to_wide_null("chkdsk.exe");
+        let params = to_wide_null(chkdsk_args);
+        let mut request = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
         };
-        if (ret.0 as isize) > 32 {
-            Ok(RepairOutcome {
-                device_id: device.id.clone(),
-                repaired: true,
-                launched_external: true,
-                summary: format!("已在管理员窗口启动 {drive_id} {mode_label}"),
-                details: "请在弹出的管理员命令行窗口中查看实时修复进度与最终结果。".into(),
-            })
-        } else {
-            Err(UnholdError::PermissionDenied(
-                "已取消管理员授权，未启动磁盘扫描修复".into(),
-            ))
+        unsafe { ShellExecuteExW(&mut request) }
+            .map_err(|e| UnholdError::PermissionDenied(format!("管理员修复未启动，{e}")))?;
+        let process = crate::windows::OwnedHandle::new(request.hProcess)
+            .ok_or_else(|| UnholdError::System("无法获取修复任务状态".into()))?;
+        let mut status = 0;
+        if unsafe { WaitForSingleObject(process.raw(), INFINITE) } != WAIT_OBJECT_0
+            || unsafe { GetExitCodeProcess(process.raw(), &mut status) }.is_err()
+        {
+            return Err(UnholdError::System("无法确认修复任务已完成".into()));
         }
-    }
+        (
+            status as i32,
+            format!("管理员窗口中的 chkdsk 已结束，状态码 {status}"),
+        )
+    };
+    let result = match code {
+        0 => "未发现错误",
+        1 => "已修复错误",
+        2 => {
+            return Err(UnholdError::System(format!(
+                "chkdsk 状态码为 2，请核对清理结果。\n{details}"
+            )));
+        }
+        _ => {
+            return Err(UnholdError::System(format!(
+                "chkdsk 返回状态码 {code}，未确认修复成功。\n{details}"
+            )));
+        }
+    };
+    Ok(RepairOutcome {
+        device_id: device.id.clone(),
+        repaired: code == 1,
+        launched_external: external,
+        summary: format!("{drive_id} {mode_label}已结束，{result}"),
+        details,
+    })
 }
 
 fn query_filesystem_name(drive_id: &str) -> String {

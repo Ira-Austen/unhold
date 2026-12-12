@@ -2,47 +2,47 @@ use crate::model::{AccessMode, LockEntry, LockTarget, ScanResult, UnholdError};
 use crate::risk::{assess_entry_risk, is_system_critical_process};
 use crate::windows::device::{build_dos_device_map, normalize_windows_path};
 use crate::windows::io_probe::sample_processes_write_bps;
-use crate::windows::{from_wide_null, to_wide_null, OwnedHandle};
+use crate::windows::{OwnedHandle, from_wide_null, to_wide_null};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
-use windows::core::{PCWSTR, PWSTR};
 use windows::Wdk::Foundation::{NtQueryObject, OBJECT_INFORMATION_CLASS};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
 use windows::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE,
     STATUS_INFO_LENGTH_MISMATCH,
 };
 use windows::Win32::Security::{
-    EqualSid, GetTokenInformation, LookupAccountSidW, TokenUser, SID_NAME_USE, TOKEN_QUERY,
-    TOKEN_USER,
+    EqualSid, GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileType, GetFinalPathNameByHandleW, FILE_APPEND_DATA,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_SHARE_NONE,
-    FILE_TYPE_DISK, FILE_WRITE_DATA, GETFINALPATHNAMEBYHANDLE_FLAGS, OPEN_EXISTING,
+    CreateFileW, FILE_APPEND_DATA, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
+    FILE_NAME_NORMALIZED, FILE_SHARE_NONE, FILE_TYPE_DISK, FILE_WRITE_DATA,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileType, GetFinalPathNameByHandleW, OPEN_EXISTING,
     VOLUME_NAME_DOS,
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::RestartManager::{
-    RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
-    RM_PROCESS_INFO,
+    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
+    RmStartSession,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, PROCESS_BASIC_INFORMATION, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    PROCESS_BASIC_INFORMATION, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
 };
+use windows::core::{PCWSTR, PWSTR};
 
 const SYSTEM_EXTENDED_HANDLE_INFORMATION: i32 = 64;
 const PROCESS_BASIC_INFORMATION_CLASS: i32 = 0;
@@ -131,18 +131,17 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                 for (pid, app_name) in rm_procs {
                     let entry = acc_by_pid.entry(pid).or_default();
                     entry.fallback_name = Some(app_name);
-                    entry.access_mode = Some(AccessMode::ReadOnly);
                     push_unique_path(entry, path.clone());
                 }
                 // 仅针对命中的少数 PID 补充精确句柄权限与 raw_handles（极快）
-                let _ = scan_handles_and_cwd(
+                scan_handles_and_cwd(
                     &match_prefixes,
                     &dos_map,
                     Some(&target_pids),
                     false,
                     &mut acc_by_pid,
                     &mut inaccessible_process_count,
-                );
+                )?;
             } else if is_file_exclusively_unlocked(path) {
                 // 能以独占方式打开说明确实无占用，直接高速返回
             } else {
@@ -186,12 +185,17 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     let self_pid = unsafe { GetCurrentProcessId() };
     acc_by_pid.remove(&self_pid);
 
-    // 仅对持有写入句柄 (AccessMode::Write) 的进程采样进程级写速率，避免将写系统盘日志/缓存误判为写入外置设备
+    // 仅对有写权限或权限未知的进程采样，避免将写系统盘日志/缓存误判为写入外置设备
     let snapshot = take_process_snapshot();
     let current_user_sid = get_current_user_sid();
     let write_pids: Vec<u32> = acc_by_pid
         .iter()
-        .filter(|(_, acc)| acc.access_mode == Some(AccessMode::Write))
+        .filter(|(_, acc)| {
+            matches!(
+                acc.access_mode,
+                None | Some(AccessMode::Write | AccessMode::Unknown)
+            )
+        })
         .map(|(&pid, _)| pid)
         .collect();
     let write_rates = if write_pids.is_empty() {
@@ -223,6 +227,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
 
         entries.push(LockEntry {
             pid,
+            started_at: process_start_time(pid),
             ppid,
             name,
             exe_path,
@@ -250,6 +255,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
 
     Ok(ScanResult {
         target: target.display_label(),
+        probe_error: None,
         entries,
         device_write_bps,
         in_flight_io: 0,
@@ -349,15 +355,7 @@ fn scan_file_restart_manager(path: &Path) -> Vec<(u32, String)> {
     let mut count = 0u32;
     let mut reboot_reasons = 0u32;
 
-    let first = unsafe {
-        RmGetList(
-            session,
-            &mut needed,
-            &mut count,
-            None,
-            &mut reboot_reasons,
-        )
-    };
+    let first = unsafe { RmGetList(session, &mut needed, &mut count, None, &mut reboot_reasons) };
     if first != ERROR_MORE_DATA || needed == 0 {
         return Vec::new();
     }
@@ -393,17 +391,10 @@ fn file_object_type_index() -> Result<u16, UnholdError> {
         return Ok(idx);
     }
 
-    let probe_path = std::env::temp_dir().join(format!(
-        "unhold-file-type-probe-{}.tmp",
-        unsafe { GetCurrentProcessId() }
-    ));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(&probe_path)
-        .map_err(|e| UnholdError::System(format!("创建探测临时文件失败 ({}): {e}", probe_path.display())))?;
+    // 只读打开当前程序，避免并发扫描共享临时文件。
+    let file = std::env::current_exe()
+        .and_then(std::fs::File::open)
+        .map_err(|e| UnholdError::System(format!("打开探测文件失败，{e}")))?;
     let raw_handle = file.as_raw_handle() as usize;
     let my_pid = unsafe { GetCurrentProcessId() } as usize;
 
@@ -421,9 +412,6 @@ fn file_object_type_index() -> Result<u16, UnholdError> {
             }
         }
     }
-
-    drop(file);
-    let _ = std::fs::remove_file(&probe_path);
 
     if let Some(idx) = found {
         let _ = CACHE.set(idx);
@@ -452,7 +440,9 @@ fn query_system_handles_raw() -> Result<Vec<u8>, UnholdError> {
             return Ok(buf);
         }
         if status == STATUS_INFO_LENGTH_MISMATCH {
-            size = ret_len.saturating_add(128 * 1024).max(size.saturating_mul(2));
+            size = ret_len
+                .saturating_add(128 * 1024)
+                .max(size.saturating_mul(2));
         } else if status.0 == STATUS_ACCESS_DENIED_RAW {
             return Err(UnholdError::PermissionDenied(
                 "系统拒绝访问全局句柄表 (STATUS_ACCESS_DENIED)，请使用管理员深度扫描 (--elevate)"
@@ -509,10 +499,10 @@ fn scan_handles_and_cwd(
         if pid <= 4 || pid == self_pid {
             continue;
         }
-        if let Some(filter) = only_pids {
-            if !filter.contains(&pid) {
-                continue;
-            }
+        if let Some(filter) = only_pids
+            && !filter.contains(&pid)
+        {
+            continue;
         }
         handles_by_pid
             .entry(pid)
@@ -570,6 +560,7 @@ fn scan_handles_and_cwd(
     }
 
     // 铁律 3：按工作槽数并发提交给固定工作线程池，单句柄 50ms 防死锁超时
+    let expected = disk_handles.len();
     let resolved_hits: Vec<(u32, usize, u32, String)> = if disk_handles.len() <= 32 {
         disk_handles
             .into_iter()
@@ -585,10 +576,9 @@ fn scan_handles_and_cwd(
         thread::scope(|s| {
             let mut join_handles = Vec::with_capacity(chunks);
             for (slot_idx, chunk) in disk_handles.chunks(chunk_size).enumerate() {
-                let items: Vec<_> = chunk.to_vec();
                 join_handles.push(s.spawn(move || {
-                    let mut local = Vec::new();
-                    for (pid, raw_val, access, dup_raw) in items {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for &(pid, raw_val, access, dup_raw) in chunk {
                         if let Some(path) =
                             pool.resolve_on_slot(slot_idx, HANDLE(dup_raw as *mut c_void))
                         {
@@ -607,6 +597,12 @@ fn scan_handles_and_cwd(
         results
     };
 
+    if resolved_hits.len() != expected {
+        return Err(UnholdError::System(format!(
+            "扫描不完整，{} 个磁盘句柄路径解析失败，请重试",
+            expected - resolved_hits.len()
+        )));
+    }
     for (pid, raw_val, granted_access, raw_path) in resolved_hits {
         let norm = normalize_windows_path(&raw_path, dos_map);
         if path_matches_prefixes(&norm, match_prefixes) {
@@ -630,10 +626,10 @@ fn scan_handles_and_cwd(
             if pid <= 4 || pid == self_pid {
                 continue;
             }
-            if let Some(filter) = only_pids {
-                if !filter.contains(&pid) {
-                    continue;
-                }
+            if let Some(filter) = only_pids
+                && !filter.contains(&pid)
+            {
+                continue;
             }
             if let Some(cwd) = read_process_cwd(pid) {
                 let norm = normalize_windows_path(&cwd, dos_map);
@@ -670,14 +666,23 @@ struct ResolveTask {
     reply: mpsc::SyncSender<Option<String>>,
 }
 
+impl Drop for ResolveTask {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.raw_handle as *mut c_void));
+        }
+    }
+}
+
 struct WorkerSlot {
     tx: mpsc::SyncSender<ResolveTask>,
+    worker: thread::JoinHandle<()>,
 }
 
 struct PathResolverPool {
     workers: Vec<Mutex<Option<WorkerSlot>>>,
     next_rr: AtomicUsize,
-    replacements: AtomicUsize,
+    retired: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl PathResolverPool {
@@ -685,13 +690,13 @@ impl PathResolverPool {
         static POOL: OnceLock<PathResolverPool> = OnceLock::new();
         POOL.get_or_init(|| {
             let mut workers = Vec::with_capacity(4);
-            for i in 0..4 {
-                workers.push(Mutex::new(Some(spawn_resolver_worker(i))));
+            for _ in 0..4 {
+                workers.push(Mutex::new(None));
             }
             PathResolverPool {
                 workers,
                 next_rr: AtomicUsize::new(0),
-                replacements: AtomicUsize::new(0),
+                retired: Mutex::new(Vec::new()),
             }
         })
     }
@@ -703,34 +708,25 @@ impl PathResolverPool {
     }
 
     fn resolve_on_slot(&self, slot_idx: usize, handle: HANDLE) -> Option<String> {
-        let mut guard = self.workers[slot_idx % self.workers.len()].lock().ok()?;
-
-        if guard.is_none() {
-            if self.replacements.load(Ordering::Relaxed) < MAX_HUNG_WORKER_REPLACEMENTS {
-                self.replacements.fetch_add(1, Ordering::Relaxed);
-                *guard = Some(spawn_resolver_worker(slot_idx));
-            } else {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                return None;
-            }
-        }
-
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let task = ResolveTask {
             raw_handle: handle.0 as usize,
             reply: reply_tx,
         };
+        let mut guard = self.workers[slot_idx % self.workers.len()].lock().ok()?;
 
-        let send_ok = guard
-            .as_ref()
-            .map(|slot| slot.tx.send(task).is_ok())
-            .unwrap_or(false);
-        if !send_ok {
-            unsafe {
-                let _ = CloseHandle(handle);
+        if guard.is_none() {
+            let mut retired = self.retired.lock().ok()?;
+            retired.retain(|worker| !worker.is_finished());
+            if retired.len() >= MAX_HUNG_WORKER_REPLACEMENTS {
+                return None;
             }
+            *guard = spawn_resolver_worker(slot_idx)
+                .map_err(|err| warn!("无法创建路径解析线程，{err}"))
+                .ok();
+        }
+
+        if guard.as_ref()?.tx.send(task).is_err() {
             *guard = None;
             return None;
         }
@@ -739,8 +735,9 @@ impl PathResolverPool {
             Ok(path) => path,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 warn!("句柄路径查询超过 {HANDLE_RESOLVE_TIMEOUT_MS}ms，已跳过以防止死锁");
-                // 放弃可能挂起的 worker 槽位，下次按需重建（受上限保护）
-                *guard = None;
+                if let Some(slot) = guard.take() {
+                    self.retired.lock().ok()?.push(slot.worker);
+                }
                 None
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -751,21 +748,18 @@ impl PathResolverPool {
     }
 }
 
-fn spawn_resolver_worker(id: usize) -> WorkerSlot {
+fn spawn_resolver_worker(id: usize) -> std::io::Result<WorkerSlot> {
     let (tx, rx) = mpsc::sync_channel::<ResolveTask>(1);
-    let _ = thread::Builder::new()
+    let worker = thread::Builder::new()
         .name(format!("unhold-path-worker-{id}"))
         .spawn(move || {
             while let Ok(task) = rx.recv() {
                 let handle = HANDLE(task.raw_handle as *mut c_void);
                 let resolved = query_handle_path_blocking(handle);
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
                 let _ = task.reply.send(resolved);
             }
-        });
-    WorkerSlot { tx }
+        })?;
+    Ok(WorkerSlot { tx, worker })
 }
 
 fn query_handle_path_blocking(handle: HANDLE) -> Option<String> {
@@ -784,7 +778,8 @@ fn query_handle_path_blocking(handle: HANDLE) -> Option<String> {
         )
     };
     if status.is_ok() {
-        let ustr = unsafe { std::ptr::read_unaligned(obj_buf.as_ptr() as *const UnicodeStringNative) };
+        let ustr =
+            unsafe { std::ptr::read_unaligned(obj_buf.as_ptr() as *const UnicodeStringNative) };
         if ustr.length > 0 && ustr.buffer != 0 {
             let char_len = (ustr.length / 2) as usize;
             let start = ustr.buffer as *const u16;
@@ -792,7 +787,7 @@ fn query_handle_path_blocking(handle: HANDLE) -> Option<String> {
             let buf_end = buf_start + buf_bytes;
             let str_start = start as usize;
             let str_end = str_start.saturating_add(ustr.length as usize);
-            if str_start >= buf_start && str_end <= buf_end && (str_start % 2 == 0) {
+            if str_start >= buf_start && str_end <= buf_end && (str_start.is_multiple_of(2)) {
                 let slice = unsafe { std::slice::from_raw_parts(start, char_len) };
                 return Some(String::from_utf16_lossy(slice));
             }
@@ -838,10 +833,11 @@ fn read_process_cwd(pid: u32) -> Option<String> {
                 &mut ret_len,
             )
         };
-        if status.is_ok() && wow64_peb != 0 {
-            if let Some(cwd32) = read_cwd_from_peb32(proc_handle.raw(), wow64_peb) {
-                return Some(cwd32);
-            }
+        if status.is_ok()
+            && wow64_peb != 0
+            && let Some(cwd32) = read_cwd_from_peb32(proc_handle.raw(), wow64_peb)
+        {
+            return Some(cwd32);
         }
     }
 
@@ -877,8 +873,10 @@ fn read_process_cwd(pid: u32) -> Option<String> {
         return None;
     }
 
-    let dos_path =
-        read_remote_val::<UnicodeStringNative>(proc_handle.raw(), params_ptr + PARAMS_CURDIR_OFFSET)?;
+    let dos_path = read_remote_val::<UnicodeStringNative>(
+        proc_handle.raw(),
+        params_ptr + PARAMS_CURDIR_OFFSET,
+    )?;
     read_remote_wide_string(proc_handle.raw(), dos_path.buffer, dos_path.length as usize)
 }
 
@@ -889,7 +887,11 @@ fn read_cwd_from_peb32(proc_handle: HANDLE, peb32_addr: usize) -> Option<String>
         return None;
     }
     let dos_path = read_remote_val::<UnicodeString32>(proc_handle, params_ptr32 + 0x24)?;
-    read_remote_wide_string(proc_handle, dos_path.buffer as usize, dos_path.length as usize)
+    read_remote_wide_string(
+        proc_handle,
+        dos_path.buffer as usize,
+        dos_path.length as usize,
+    )
 }
 
 fn read_remote_val<T: Copy + Default>(proc_handle: HANDLE, addr: usize) -> Option<T> {
@@ -970,6 +972,29 @@ fn take_process_snapshot() -> HashMap<u32, ProcessSnapshotInfo> {
     map
 }
 
+fn process_start_time(pid: u32) -> Option<u64> {
+    let process = OwnedHandle::new(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?,
+    )?;
+    handle_start_time(&process)
+}
+
+pub(crate) fn handle_start_time(process: &OwnedHandle) -> Option<u64> {
+    use windows::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe {
+        GetProcessTimes(
+            process.raw(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
 fn query_process_exe_path(pid: u32) -> Option<PathBuf> {
     let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
         .ok()
@@ -985,7 +1010,9 @@ fn query_process_exe_path(pid: u32) -> Option<PathBuf> {
         )
     };
     if ok.is_ok() && len > 0 {
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &buf[..len as usize],
+        )))
     } else {
         None
     }
@@ -1074,9 +1101,57 @@ fn read_token_user_buf(token: HANDLE) -> Option<Vec<u8>> {
             &mut needed,
         )
     };
-    if ok.is_ok() {
-        Some(buf)
-    } else {
-        None
+    if ok.is_ok() { Some(buf) } else { None }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use std::os::windows::io::IntoRawHandle;
+
+    #[test]
+    fn timed_out_workers_return_capacity_when_finished() {
+        let pool = PathResolverPool {
+            workers: vec![Mutex::new(None)],
+            next_rr: AtomicUsize::new(0),
+            retired: Mutex::new(Vec::new()),
+        };
+        let new_handle = || {
+            HANDLE(
+                std::fs::File::open(std::env::current_exe().unwrap())
+                    .unwrap()
+                    .into_raw_handle(),
+            )
+        };
+        let mut resume = Vec::new();
+        for _ in 0..MAX_HUNG_WORKER_REPLACEMENTS {
+            let (tx, rx) = mpsc::sync_channel::<ResolveTask>(1);
+            let (signal, wait) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let task = rx.recv().unwrap();
+                let _ = wait.recv();
+                drop(task);
+            });
+            *pool.workers[0].lock().unwrap() = Some(WorkerSlot { tx, worker });
+            resume.push(signal);
+            assert!(pool.resolve_disk_handle_path(new_handle()).is_none());
+        }
+        assert!(pool.resolve_disk_handle_path(new_handle()).is_none());
+        for signal in resume {
+            signal.send(()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pool
+            .retired
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| !h.is_finished())
+        {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pool.resolve_disk_handle_path(new_handle()).is_some());
+        assert!(pool.retired.lock().unwrap().is_empty());
     }
 }

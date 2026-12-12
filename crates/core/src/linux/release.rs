@@ -4,15 +4,25 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub fn release_entry(entry: &LockEntry, action: ReleaseAction) -> Result<(), UnholdError> {
-    if entry.is_system_critical && action == ReleaseAction::ForceTerminate {
+    if entry.is_system_critical || crate::risk::is_explorer_process(&entry.name) {
         return Err(UnholdError::PermissionDenied(format!(
-            "拒绝强杀系统关键进程 {} (PID {})",
+            "请手动处理系统进程或文件管理器 {} (PID {})",
             entry.name, entry.pid
         )));
     }
 
+    let started = std::fs::read_to_string(format!("/proc/{}/stat", entry.pid))
+        .ok()
+        .as_deref()
+        .and_then(crate::linux_parsers::parse_proc_stat_start_time);
+    if started.is_none() || started != entry.started_at {
+        return Err(UnholdError::NotFound("进程身份已变化，请重新扫描".into()));
+    }
     match action {
-        ReleaseAction::CloseExplorerWindow | ReleaseAction::GracefulClose => {
+        ReleaseAction::CloseExplorerWindow => Err(UnholdError::Unsupported(
+            "无法单独关闭文件管理器窗口，请手动关闭目标窗口".into(),
+        )),
+        ReleaseAction::GracefulClose => {
             send_signal(entry.pid, libc::SIGTERM)?;
             wait_for_exit(entry.pid, Duration::from_millis(1500))
         }
@@ -21,8 +31,7 @@ pub fn release_entry(entry: &LockEntry, action: ReleaseAction) -> Result<(), Unh
         )),
         ReleaseAction::ForceTerminate => {
             send_signal(entry.pid, libc::SIGKILL)?;
-            let _ = wait_for_exit(entry.pid, Duration::from_millis(500));
-            Ok(())
+            wait_for_exit(entry.pid, Duration::from_millis(500))
         }
     }
 }

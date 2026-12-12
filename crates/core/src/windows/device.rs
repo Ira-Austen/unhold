@@ -1,20 +1,20 @@
 use crate::model::{DeviceKind, RemovableDevice, UnholdError};
-use crate::windows::{from_wide_null, to_wide_null, volume_device_path, OwnedHandle};
+use crate::windows::{OwnedHandle, from_wide_null, to_wide_null, volume_device_path};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{
-    BusType1394, BusTypeMmc, BusTypeSd, BusTypeUsb, CreateFileW, GetDiskFreeSpaceExW,
-    GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW, QueryDosDeviceW,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    BusType1394, BusTypeMmc, BusTypeSd, BusTypeUsb, CreateFileW, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW,
+    GetLogicalDriveStringsW, GetVolumeInformationW, OPEN_EXISTING, QueryDosDeviceW,
     STORAGE_BUS_TYPE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
-    PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
-    STORAGE_PROPERTY_QUERY,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+    StorageDeviceProperty,
 };
+use windows::core::PCWSTR;
 
 const DRIVE_REMOVABLE_TYPE: u32 = 2;
 const DRIVE_FIXED_TYPE: u32 = 3;
@@ -32,7 +32,9 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
     let mut buf = vec![0u16; 512];
     let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) };
     if len == 0 {
-        return Err(UnholdError::System("无法枚举逻辑盘符 (GetLogicalDriveStringsW)".into()));
+        return Err(UnholdError::System(
+            "无法枚举逻辑盘符 (GetLogicalDriveStringsW)".into(),
+        ));
     }
     if len as usize > buf.len() {
         buf.resize(len as usize + 1, 0);
@@ -78,15 +80,16 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
         }
 
         let kind = classify_device_kind(drive_type, desc.bus_type, desc.removable_media);
-        let label = query_volume_label(&root_str);
+        let (label, identity) = query_volume_label(&root_str);
         let (total_bytes, available_bytes) = query_disk_space(&root_str);
-        let physical_drive = query_device_number(&drive_id)
-            .map(|num| format!(r"\\.\PhysicalDrive{}", num.DeviceNumber));
+        let physical_drive =
+            query_device_number(&drive_id).map(|num| block_device_path(kind, num.DeviceNumber));
 
         let display_name = build_display_name(&drive_id, &label, &desc.vendor_product, kind);
 
         devices.push(RemovableDevice {
             id: drive_id,
+            identity,
             display_name,
             mount_points: vec![PathBuf::from(&root_str)],
             block_device: physical_drive,
@@ -202,7 +205,15 @@ fn read_c_string_at(buf: &[u8], offset: usize) -> String {
     String::from_utf8_lossy(&slice[..end]).into_owned()
 }
 
-pub(crate) fn query_device_number(drive_id: &str) -> Option<STORAGE_DEVICE_NUMBER> {
+pub(crate) fn block_device_path(kind: DeviceKind, number: u32) -> String {
+    if kind == DeviceKind::OpticalDrive {
+        format!(r"\\.\CdRom{number}")
+    } else {
+        format!(r"\\.\PhysicalDrive{number}")
+    }
+}
+
+fn query_device_number(drive_id: &str) -> Option<STORAGE_DEVICE_NUMBER> {
     let vol_path = to_wide_null(volume_device_path(drive_id));
     let handle = unsafe {
         CreateFileW(
@@ -218,6 +229,10 @@ pub(crate) fn query_device_number(drive_id: &str) -> Option<STORAGE_DEVICE_NUMBE
     .ok()
     .and_then(OwnedHandle::new)?;
 
+    query_device_number_by_handle(&handle)
+}
+
+pub(crate) fn query_device_number_by_handle(handle: &OwnedHandle) -> Option<STORAGE_DEVICE_NUMBER> {
     let mut sdn = STORAGE_DEVICE_NUMBER::default();
     let mut returned = 0u32;
     let ok = unsafe {
@@ -232,30 +247,30 @@ pub(crate) fn query_device_number(drive_id: &str) -> Option<STORAGE_DEVICE_NUMBE
             None,
         )
     };
-    if ok.is_ok() {
-        Some(sdn)
-    } else {
-        None
-    }
+    (ok.is_ok() && returned as usize == std::mem::size_of::<STORAGE_DEVICE_NUMBER>()).then_some(sdn)
 }
 
-fn query_volume_label(root: &str) -> String {
+fn query_volume_label(root: &str) -> (String, Option<String>) {
+    let mut serial = 0u32;
     let root_wide = to_wide_null(root);
     let mut vol_name = [0u16; 261];
     let ok = unsafe {
         GetVolumeInformationW(
             PCWSTR(root_wide.as_ptr()),
             Some(&mut vol_name),
-            None,
+            Some(&mut serial),
             None,
             None,
             None,
         )
     };
     if ok.is_ok() {
-        from_wide_null(&vol_name)
+        (
+            from_wide_null(&vol_name),
+            (serial != 0).then(|| format!("{serial:08x}")),
+        )
     } else {
-        String::new()
+        (String::new(), None)
     }
 }
 
@@ -272,11 +287,7 @@ fn query_disk_space(root: &str) -> (u64, u64) {
             Some(&mut free),
         )
     };
-    if ok.is_ok() {
-        (total, avail)
-    } else {
-        (0, 0)
-    }
+    if ok.is_ok() { (total, avail) } else { (0, 0) }
 }
 
 /// 建立内核设备路径 `\Device\HarddiskVolumeX` -> DOS 盘符 `E:` 的映射表
@@ -296,7 +307,7 @@ pub(crate) fn build_dos_device_map() -> Vec<(String, String)> {
         }
     }
     // 较长前缀优先匹配，防止前缀截断误判
-    map.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    map.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
     map
 }
 

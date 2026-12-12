@@ -29,6 +29,9 @@ impl DeviceKind {
 pub struct RemovableDevice {
     /// Win: 卷 GUID/盘符 (如 "E:"); Linux: UDisks2 ObjectPath 或 /dev/sdX
     pub id: String,
+    /// 卷序列号或介质检测时间，用于防止热插拔后误操作新盘
+    #[serde(default)]
+    pub identity: Option<String>,
     /// 卷标 + 型号，如 "KINGSTON (E:)"
     pub display_name: String,
     /// 挂载路径列表（Linux 多分区移动硬盘可能有多个挂载点）
@@ -40,11 +43,26 @@ pub struct RemovableDevice {
     pub available_bytes: u64,
     /// 是否支持物理弹仓（如光驱）
     pub can_eject_media: bool,
-    /// 是否支持安全下电（移动硬盘/U盘）
+    /// Windows 表示支持系统安全移除，Linux 表示支持 UDisks2 断电。
     pub can_power_off: bool,
 }
 
 impl RemovableDevice {
+    pub fn same_medium(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.block_device == other.block_device
+            && self.identity == other.identity
+            && self.kind == other.kind
+            && self.mount_points == other.mount_points
+            && (self.identity.is_some()
+                || (self.display_name == other.display_name
+                    && self.total_bytes == other.total_bytes))
+    }
+
+    pub fn operation_key(&self) -> &str {
+        self.block_device.as_deref().unwrap_or(&self.id)
+    }
+
     pub fn used_bytes(&self) -> u64 {
         self.total_bytes.saturating_sub(self.available_bytes)
     }
@@ -94,10 +112,10 @@ impl LockTarget {
 /// 句柄/进程对目标的访问方式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AccessMode {
-    Unknown,
     WorkingDir,
     ReadOnly,
     MemoryMapped,
+    Unknown,
     Write,
 }
 
@@ -140,9 +158,12 @@ impl RiskLevel {
 }
 
 /// 单条进程占用记录
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockEntry {
     pub pid: u32,
+    /// 同一系统内用于区分 PID 复用的进程创建时间
+    #[serde(default)]
+    pub started_at: Option<u64>,
     pub ppid: Option<u32>,
     /// 进程名，如 "wps.exe" / "bash"
     pub name: String,
@@ -161,10 +182,31 @@ pub struct LockEntry {
     pub raw_handles: Vec<u64>,
 }
 
+impl LockEntry {
+    pub(crate) fn same_holder(&self, expected: &Self) -> bool {
+        self.pid == expected.pid
+            && self.name == expected.name
+            && self.started_at.is_some()
+            && self.started_at == expected.started_at
+            && self.exe_path == expected.exe_path
+            && self.access_mode == expected.access_mode
+            && self.user == expected.user
+            && self.is_system_critical == expected.is_system_critical
+            && self.is_current_user == expected.is_current_user
+            && self.locked_paths.len() == expected.locked_paths.len()
+            && self
+                .locked_paths
+                .iter()
+                .all(|path| expected.locked_paths.contains(path))
+    }
+}
+
 /// 扫描结果汇总
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanResult {
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_error: Option<String>,
     pub entries: Vec<LockEntry>,
     /// 目标设备实时写入速率 (Bytes/s)
     pub device_write_bps: u64,
@@ -176,6 +218,14 @@ pub struct ScanResult {
 }
 
 impl ScanResult {
+    pub fn rate_label(&self) -> String {
+        if self.probe_error.is_some() {
+            "未知".into()
+        } else {
+            format_rate(self.device_write_bps)
+        }
+    }
+
     pub fn has_active_write(&self) -> bool {
         self.device_write_bps > 0
             || self.in_flight_io > 0
@@ -194,6 +244,11 @@ impl ScanResult {
             .map(|e| e.risk)
             .max()
             .unwrap_or(RiskLevel::Safe)
+            .max(if self.probe_error.is_some() {
+                RiskLevel::Caution
+            } else {
+                RiskLevel::Safe
+            })
     }
 }
 
@@ -244,6 +299,7 @@ pub struct EjectOutcome {
     pub flushed: bool,
     pub unmounted: bool,
     pub media_ejected: bool,
+    /// Windows 表示系统已确认安全移除，不能据此判断 USB 端口是否断电。
     pub powered_off: bool,
     pub message: String,
 }
@@ -265,7 +321,7 @@ pub enum UnholdError {
         scan: Option<Box<ScanResult>>,
     },
 
-    #[error("检测到活跃写入流量 ({write_bps} B/s, 在途 I/O: {in_flight_io})，已拦截高危操作")]
+    #[error("检测到写入或在途 I/O（写速率 {write_bps} B/s，在途 I/O {in_flight_io}），已拦截操作")]
     ActiveWriteBlocked {
         write_bps: u64,
         in_flight_io: u64,
@@ -281,6 +337,9 @@ pub enum UnholdError {
     #[error("当前平台或环境不支持该操作: {0}")]
     Unsupported(String),
 
+    #[error("{message}")]
+    Helper { code: i32, message: String },
+
     #[error("系统错误: {0}")]
     System(String),
 }
@@ -290,6 +349,7 @@ impl UnholdError {
     /// 0 成功 | 1 一般错误 | 2 被占用 | 3 活跃写入高危拦截 | 4 权限不足 | 5 不存在
     pub fn exit_code(&self) -> i32 {
         match self {
+            Self::Helper { code, .. } => *code,
             Self::Busy { .. } => 2,
             Self::ActiveWriteBlocked { .. } => 3,
             Self::PermissionDenied(_) => 4,

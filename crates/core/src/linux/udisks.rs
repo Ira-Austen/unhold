@@ -16,17 +16,13 @@ const IFACE_FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 
 #[derive(Debug, Clone)]
 pub(crate) struct PartitionInfo {
-    pub object_path: String,
     pub device_node: PathBuf,
     pub fs_type: String,
-    pub mount_points: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct DriveInfo {
     pub drive_path: String,
-    #[allow(dead_code)]
-    pub block_device: Option<String>,
     pub device_node: Option<PathBuf>,
     pub filesystem_paths: Vec<String>,
     pub partitions: Vec<PartitionInfo>,
@@ -55,6 +51,7 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
     // 第一遍：收集外置 Drive 对象
     struct RawDrive {
         path: String,
+        detected: u64,
         vendor: String,
         model: String,
         bus: String,
@@ -74,8 +71,7 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
         let Some(props) = find_iface(ifaces, IFACE_DRIVE) else {
             continue;
         };
-        let removable = get_bool(props, "Removable")
-            || get_bool(props, "MediaRemovable");
+        let removable = get_bool(props, "Removable") || get_bool(props, "MediaRemovable");
         let bus = get_string(props, "ConnectionBus");
         let optical = get_bool(props, "Optical");
 
@@ -87,6 +83,7 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
             obj_path.to_string(),
             RawDrive {
                 path: obj_path.to_string(),
+                detected: get_u64(props, "TimeMediaDetected").max(get_u64(props, "TimeDetected")),
                 vendor: get_string(props, "Vendor"),
                 model: get_string(props, "Model"),
                 bus,
@@ -140,7 +137,9 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
     }
 
     let mut out = Vec::with_capacity(drives.len());
-    for (_key, d) in drives {
+    for mut d in drives.into_values() {
+        d.labels.sort();
+        d.mount_points.sort();
         let kind = if d.optical {
             DeviceKind::OpticalDrive
         } else if d.bus.eq_ignore_ascii_case("sdio") {
@@ -172,6 +171,7 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
 
         out.push(RemovableDevice {
             id: d.path,
+            identity: (d.detected > 0).then(|| d.detected.to_string()),
             display_name,
             mount_points: d.mount_points,
             block_device: d.block_name,
@@ -179,7 +179,7 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
             total_bytes,
             available_bytes,
             can_eject_media: d.optical && d.ejectable,
-            can_power_off: d.can_power_off,
+            can_power_off: !d.optical && d.can_power_off,
         });
     }
 
@@ -204,8 +204,10 @@ pub(crate) fn find_drive_info(device: &RemovableDevice) -> Result<DriveInfo, Unh
 
     let mut info = DriveInfo {
         drive_path: device.id.clone(),
-        block_device: device.block_device.clone(),
-        device_node: device.block_device.as_ref().map(|b| PathBuf::from(format!("/dev/{b}"))),
+        device_node: device
+            .block_device
+            .as_ref()
+            .map(|b| PathBuf::from(format!("/dev/{b}"))),
         filesystem_paths: Vec::new(),
         partitions: Vec::new(),
         mount_points: Vec::new(),
@@ -216,13 +218,17 @@ pub(crate) fn find_drive_info(device: &RemovableDevice) -> Result<DriveInfo, Unh
 
     let mut found_drive = false;
     for (obj_path, ifaces) in &objects {
-        if obj_path.as_str() == device.id {
-            if let Some(props) = find_iface(ifaces, IFACE_DRIVE) {
-                found_drive = true;
-                info.optical = get_bool(props, "Optical");
-                info.ejectable = get_bool(props, "Ejectable");
-                info.can_power_off = get_bool(props, "CanPowerOff");
+        if obj_path.as_str() == device.id
+            && let Some(props) = find_iface(ifaces, IFACE_DRIVE)
+        {
+            let detected = get_u64(props, "TimeMediaDetected").max(get_u64(props, "TimeDetected"));
+            if device.identity != (detected > 0).then(|| detected.to_string()) {
+                return Err(UnholdError::NotFound("介质已更换，请刷新".into()));
             }
+            found_drive = true;
+            info.optical = get_bool(props, "Optical");
+            info.ejectable = get_bool(props, "Ejectable");
+            info.can_power_off = get_bool(props, "CanPowerOff");
         }
     }
 
@@ -236,7 +242,6 @@ pub(crate) fn find_drive_info(device: &RemovableDevice) -> Result<DriveInfo, Unh
         if drive_ref != device.id {
             continue;
         }
-        found_drive = true;
         let part_node = get_byte_path(block_props, "Device");
         let fs_type = get_string(block_props, "IdType");
         if let Some(ref node) = part_node {
@@ -248,14 +253,12 @@ pub(crate) fn find_drive_info(device: &RemovableDevice) -> Result<DriveInfo, Unh
             let mps = get_mount_points(fs_props);
             if !mps.is_empty() {
                 info.filesystem_paths.push(obj_path.to_string());
-                info.mount_points.extend(mps.clone());
+                info.mount_points.extend(mps);
             }
             if let Some(node) = part_node {
                 info.partitions.push(PartitionInfo {
-                    object_path: obj_path.to_string(),
                     device_node: PathBuf::from(node),
                     fs_type,
-                    mount_points: mps,
                 });
             }
         }
@@ -266,6 +269,11 @@ pub(crate) fn find_drive_info(device: &RemovableDevice) -> Result<DriveInfo, Unh
             "UDisks2 中未找到设备: {}",
             device.id
         )));
+    }
+    info.mount_points.sort();
+    info.mount_points.dedup();
+    if info.mount_points != device.mount_points {
+        return Err(UnholdError::NotFound("设备挂载点已变化，请刷新".into()));
     }
     Ok(info)
 }
@@ -408,16 +416,9 @@ fn get_object_path(props: &HashMap<String, OwnedValue>, key: &str) -> Option<Str
 
 fn get_byte_path(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
     let raw: Vec<u8> = props.get(key)?.clone().try_into().ok()?;
-    let trimmed = raw
-        .split(|&b| b == 0)
-        .next()
-        .unwrap_or(&raw);
+    let trimmed = raw.split(|&b| b == 0).next().unwrap_or(&raw);
     let s = String::from_utf8_lossy(trimmed).into_owned();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 fn get_mount_points(props: &HashMap<String, OwnedValue>) -> Vec<PathBuf> {

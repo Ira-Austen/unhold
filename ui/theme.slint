@@ -49,6 +49,7 @@ export struct DeviceItem {
     space-summary: string,
     usage-ratio: float,
     write-rate-text: string,
+    probe-known: bool,
     is-writing: bool,
     busy: bool,
     busy-label: string,
@@ -57,6 +58,8 @@ export struct DeviceItem {
 
 export struct LockRow {
     pid: int,
+    batch: int,
+    can-release: bool,
     ppid-text: string,
     depth: int,
     name: string,

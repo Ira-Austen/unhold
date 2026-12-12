@@ -60,7 +60,7 @@ export component DeviceCard inherits Rectangle {
                         Rectangle {
                             height: 20px;
                             border-radius: 10px;
-                            background: device.is-writing ? Theme.danger-bg : Theme.safe-bg;
+                            background: !device.probe-known ? Theme.caution-bg : device.is-writing ? Theme.danger-bg : Theme.safe-bg;
                             HorizontalLayout {
                                 padding-left: 8px;
                                 padding-right: 8px;
@@ -71,11 +71,11 @@ export component DeviceCard inherits Rectangle {
                                     height: 6px;
                                     border-radius: 3px;
                                     y: 7px;
-                                    background: device.is-writing ? Theme.danger-fg : Theme.safe-fg;
+                                    background: !device.probe-known ? Theme.caution-fg : device.is-writing ? Theme.danger-fg : Theme.safe-fg;
                                 }
                                 Text {
-                                    text: device.is-writing ? "写入 " + device.write-rate-text : "空闲";
-                                    color: device.is-writing ? Theme.danger-fg : Theme.safe-fg;
+                                    text: !device.probe-known ? "写入未知" : device.is-writing ? "I/O " + device.write-rate-text : "空闲";
+                                    color: !device.probe-known ? Theme.caution-fg : device.is-writing ? Theme.danger-fg : Theme.safe-fg;
                                     font-size: 12px;
                                     font-weight: 400;
                                     vertical-alignment: center;

@@ -29,13 +29,13 @@ mod windows_impl {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::OnceLock;
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-        TranslateMessage, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DEVICECHANGE, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW,
+        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DEVICECHANGE, WNDCLASSW,
     };
+    use windows::core::PCWSTR;
 
     const DBT_DEVICEARRIVAL: usize = 0x8000;
     const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
@@ -58,10 +58,9 @@ mod windows_impl {
                 wparam.0,
                 DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED
             )
+            && let Some(cb) = CALLBACK.get()
         {
-            if let Some(cb) = CALLBACK.get() {
-                cb();
-            }
+            cb();
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
@@ -109,8 +108,8 @@ mod windows_impl {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
-    use zbus::blocking::{Connection, MessageIterator};
     use zbus::MatchRule;
+    use zbus::blocking::{Connection, MessageIterator};
 
     pub fn spawn<F: Fn() + Send + Sync + 'static>(cb: F) {
         let _ = thread::Builder::new()

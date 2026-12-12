@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 use unhold_core::model::UnholdError;
 
 /// 按需提权执行 `unhold-cli` 并取回其 JSON 输出
@@ -10,7 +10,7 @@ pub fn run_elevated_cli(args: &[String]) -> Result<String, UnholdError> {
     run_elevated_binary(&exe, args)
 }
 
-pub fn run_elevated_binary(exe: &PathBuf, args: &[String]) -> Result<String, UnholdError> {
+pub fn run_elevated_binary(exe: &Path, args: &[String]) -> Result<String, UnholdError> {
     #[cfg(windows)]
     {
         run_elevated_windows(exe, args)
@@ -29,27 +29,41 @@ pub fn run_elevated_binary(exe: &PathBuf, args: &[String]) -> Result<String, Unh
 }
 
 #[cfg(windows)]
-fn run_elevated_windows(exe: &PathBuf, args: &[String]) -> Result<String, UnholdError> {
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+
+    // 双引号前的反斜杠必须成对转义，包括路径末尾紧邻结束引号的部分。
+    let mut result = String::from("\"");
+    let mut slashes = 0;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            continue;
+        }
+        let count = if ch == '"' { slashes * 2 + 1 } else { slashes };
+        result.extend(std::iter::repeat_n('\\', count));
+        result.push(ch);
+        slashes = 0;
+    }
+    result.extend(std::iter::repeat_n('\\', slashes * 2));
+    result.push('"');
+    result
+}
+
+#[cfg(windows)]
+fn run_elevated_windows(exe: &Path, args: &[String]) -> Result<String, UnholdError> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, INFINITE,
-    };
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::PCWSTR;
 
     fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
         s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
-    }
-
-    fn quote_arg(a: &str) -> String {
-        if a.is_empty() || a.contains([' ', '\t', '"']) {
-            format!("\"{}\"", a.replace('"', "\\\""))
-        } else {
-            a.to_string()
-        }
     }
 
     let out_file = std::env::temp_dir().join(format!(
@@ -57,7 +71,7 @@ fn run_elevated_windows(exe: &PathBuf, args: &[String]) -> Result<String, Unhold
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
+            .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
 
@@ -95,28 +109,32 @@ fn run_elevated_windows(exe: &PathBuf, args: &[String]) -> Result<String, Unhold
     let mut exit_code = 1u32;
     // 复制到本地变量，避免 32 位 (i686) 下 packed SHELLEXECUTEINFOW 字段未对齐引用 (E0793)
     let h_proc = sei.hProcess;
-    if !h_proc.is_invalid() && !h_proc.0.is_null() {
-        unsafe {
-            let _ = WaitForSingleObject(h_proc, INFINITE);
-            let _ = GetExitCodeProcess(h_proc, &mut exit_code);
-            let _ = CloseHandle(h_proc);
-        }
+    if h_proc.is_invalid() {
+        return Err(UnholdError::System("无法取得提权助手进程".into()));
     }
-
-    let content = std::fs::read_to_string(&out_file).unwrap_or_default();
+    let finished = unsafe {
+        let ok = WaitForSingleObject(h_proc, INFINITE) == WAIT_OBJECT_0
+            && GetExitCodeProcess(h_proc, &mut exit_code).is_ok();
+        let _ = CloseHandle(h_proc);
+        ok
+    };
+    if !finished {
+        return Err(UnholdError::System("无法确认提权助手已完成".into()));
+    }
+    let result = std::fs::read_to_string(&out_file);
     let _ = std::fs::remove_file(&out_file);
-
-    if content.is_empty() && exit_code != 0 {
-        return Err(UnholdError::System(format!(
-            "提权助手执行失败 (退出码 {exit_code})"
-        )));
+    match result {
+        Ok(content) => check_output(exit_code as i32, content, ""),
+        Err(e) => check_output(
+            exit_code as i32,
+            String::new(),
+            &format!("读取助手输出失败，{e}"),
+        ),
     }
-    Ok(content)
 }
 
 #[cfg(target_os = "linux")]
-fn run_elevated_linux(exe: &PathBuf, args: &[String]) -> Result<String, UnholdError> {
-    use std::path::Path;
+fn run_elevated_linux(exe: &Path, args: &[String]) -> Result<String, UnholdError> {
     use std::process::Command;
 
     let pkexec_path = ["/usr/bin/pkexec", "/bin/pkexec"]
@@ -125,7 +143,7 @@ fn run_elevated_linux(exe: &PathBuf, args: &[String]) -> Result<String, UnholdEr
 
     let Some(pkexec) = pkexec_path else {
         return Err(UnholdError::PermissionDenied(
-            "系统未检测到 pkexec，无法发起管理员深度扫描；当前用户下的全部功能仍可免 root 正常使用".into(),
+            "系统未检测到 pkexec，无法发起管理员深度扫描。仍可扫描当前用户能访问的进程。".into(),
         ));
     };
 
@@ -137,12 +155,77 @@ fn run_elevated_linux(exe: &PathBuf, args: &[String]) -> Result<String, UnholdEr
         .map_err(|e| UnholdError::System(format!("启动 pkexec 失败: {e}")))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if stdout.trim().is_empty() && !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(UnholdError::PermissionDenied(format!(
-            "管理员授权失败或已取消: {}",
-            stderr.trim()
-        )));
+    check_output(
+        output.status.code().unwrap_or(1),
+        stdout,
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+fn check_output(code: i32, raw: String, stderr: &str) -> Result<String, UnholdError> {
+    let json = serde_json::from_str::<serde_json::Value>(&raw);
+    if code != 0 || json.as_ref().is_ok_and(|v| v["ok"] == false) {
+        let value = json.unwrap_or_default();
+        let message = value["error"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stderr.trim());
+        let status = if code != 0 {
+            code
+        } else {
+            value["exit_code"].as_i64().unwrap_or(1) as i32
+        };
+        return Err(UnholdError::Helper {
+            code: if (1..=255).contains(&status) {
+                status
+            } else {
+                1
+            },
+            message: if message.is_empty() {
+                format!("提权助手执行失败（状态码 {code}）")
+            } else {
+                message.into()
+            },
+        });
     }
-    Ok(stdout)
+    json.map_err(|e| UnholdError::System(format!("提权助手未返回有效 JSON，{stderr} {e}")))?;
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn quotes_directory_paths_without_absorbing_following_options() {
+        assert_eq!(quote_arg(""), "\"\"");
+        assert_eq!(quote_arg(r"E:\"), r"E:\");
+        assert_eq!(quote_arg(r"E:\My USB\资料\"), r#""E:\My USB\资料\\""#);
+        assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn helper_requires_valid_output_and_success() {
+        for payload in ["", "broken"] {
+            assert!(check_output(0, payload.into(), "").is_err());
+        }
+        for code in [0, 4] {
+            let e = check_output(
+                code,
+                r#"{"ok":false,"exit_code":4,"error":"denied"}"#.into(),
+                "",
+            )
+            .unwrap_err();
+            assert_eq!(e.exit_code(), 4);
+            assert_eq!(e.to_string(), "denied");
+        }
+        assert_eq!(
+            check_output(5, "{}".into(), "missing")
+                .unwrap_err()
+                .exit_code(),
+            5
+        );
+        assert_eq!(check_output(0, "{}".into(), "").unwrap(), "{}");
+    }
 }

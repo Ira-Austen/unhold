@@ -12,8 +12,8 @@
 
 | 平台 | 支持版本 | 芯片架构 | 运行形态 | 权限要求 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | Windows 7 SP1 / 10 / 11 | `x86_64`、`i686`（32 位 Win7/10 兼容） | 单文件绿色 `.exe` | 默认普通权限；查系统服务占用时按需 UAC 提权 |
-| **国产 Linux** | 统信 UOS（V20/V23）、银河麒麟（V10/V11）、openKylin 及主流发行版 | `x86_64`、`aarch64`（飞腾/鲲鹏）、`loongarch64`（龙芯） | 免安装绿色目录 + `run.sh`（可选用户态快捷方式） | **默认免 root 完整可用**；仅极少数 root 服务占用时降级提示或可选 `pkexec` |
+| **Windows** | Windows 7 SP1 / 10 / 11 | `x86_64`、`i686`（32 位 Win7/10 兼容） | 按架构发布 ZIP，`unhold.exe` 与 `unhold-cli.exe` 同目录 | 普通权限启动，深度扫描和磁盘修复按需请求 UAC |
+| **国产 Linux** | 统信 UOS（V20/V23）、银河麒麟（V10/V11）、openKylin 及主流发行版 | `x86_64`、`aarch64`（飞腾/鲲鹏）、`loongarch64`（龙芯） | 免安装绿色目录 + `run.sh`（可选用户态快捷方式） | 普通权限启动，实际权限由系统策略决定，按需调用 `pkexec` |
 
 ### 1.2 非功能性核心指标（性能与资源红线）
 
@@ -40,7 +40,7 @@ flowchart TD
     end
 
     subgraph CLI["执行与提权层：unhold-cli (可独立使用 / 按需提权)"]
-        Cmd["CLI 解析 & JSON-RPC 通道 (stdin/stdout)"]
+        Cmd["CLI 参数解析与 JSON 输出"]
         Elev["按需提权封装 (Win runas / Linux pkexec)"]
     end
 
@@ -71,25 +71,28 @@ sequenceDiagram
     participant Eject as 刷盘弹出 (Ejector)
 
     User->>App: 点击「安全弹出」目标设备
-    App->>Eject: 1. 快速尝试：Flush 刷盘 + 直接卸载
+    Note over App,Scan: GUI 先扫描占用并检查设备写入状态
+    App->>Eject: 1. 核实设备，尝试刷盘并由系统锁卷或卸载
     alt 无任何占用
-        Eject-->>App: 卸载并安全断电/弹仓成功
-        App-->>User: 提示“现在可以安全拔出设备”
+        Eject-->>App: 返回卸载、系统移除、断电或弹仓结果
+        App-->>User: 按实际完成的步骤提示
     else 提示 Busy (存在占用)
         App->>Probe: 2. 连续采样 500ms 检测写流量与在途 I/O
         App->>Scan: 3. 并发扫描目标卷所有占用进程与访问模式
         Probe-->>App: 返回实时写入速率 (write_bps) 与队列深度
         Scan-->>App: 返回 LockEntry 列表及风险等级 (红/黄/绿)
-        alt 检测到活跃写入 (红色高危)
-            App-->>User: 标红拦截警告（显示正在写入速率），禁止一键强杀
+        alt 采样或扫描失败
+            App-->>User: 提示失败原因，停止自动释放
+        else 检测到写入或无法排除写入的在途 I/O
+            App-->>User: 暂停操作，提示等待
         else 仅只读 / 目录停留 / 静止句柄
             App-->>User: 展示占用进程列表与父进程树，提供分级释放选项
-            User->>App: 确认释放（关闭窗口 → 优雅退出 → 强制结束）
-            App->>Rel: 4. 执行对应级别的释放动作
+            User->>App: 选择释放方式或启用温和释放
+            App->>Rel: 4. 核实进程身份和占用范围，执行指定动作
             Rel-->>App: 释放完成
-            App->>Eject: 5. 二次校验 → Flush 刷盘 → Lock/Unmount → 硬件弹出/断电
-            Eject-->>App: 成功
-            App-->>User: 提示“已安全释放并弹出设备”
+            App->>Eject: 5. 复查占用、写入及设备身份后再尝试弹出
+            Eject-->>App: 返回结果或错误
+            App-->>User: 展示实际结果，任何必要步骤失败时提示停止拔出
         end
     end
 ```
@@ -185,6 +188,8 @@ pub enum DeviceKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemovableDevice {
     pub id: String,                     // Win: 卷 GUID/盘符; Linux: UDisks2 ObjectPath 或 /dev/sdX
+    #[serde(default)]
+    pub identity: Option<String>,       // Windows 卷序列号或 Linux 介质检测时间
     pub display_name: String,           // 卷标 + 型号，如 "KINGSTON (E:)"
     pub mount_points: Vec<PathBuf>,     // 挂载路径列表（Linux 多分区移动硬盘可能有多个挂载点）
     pub block_device: Option<String>,   // Linux: "sdb", Win: "\\\\.\\PhysicalDrive2"
@@ -192,7 +197,7 @@ pub struct RemovableDevice {
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub can_eject_media: bool,          // 是否支持物理弹仓（如光驱）
-    pub can_power_off: bool,            // 是否支持安全下电（移动硬盘/U盘）
+    pub can_power_off: bool,            // Windows 系统安全移除或 Linux UDisks2 断电能力
 }
 
 /// 句柄/进程对目标的访问方式
@@ -201,8 +206,8 @@ pub enum AccessMode {
     WorkingDir,     // 仅进程当前工作目录 (CWD) 停留在目标路径内
     ReadOnly,       // 只读打开句柄
     MemoryMapped,   // 内存映射 (mmap / DLL / exe 镜像)
+    Unknown,        // 权限不可确认，至少按 Caution 处理
     Write,          // 含写权限的句柄 (FILE_WRITE_DATA / O_WRONLY / O_RDWR)
-    Unknown,
 }
 
 /// 综合风险等级（决定 UI 颜色与按钮策略）
@@ -217,6 +222,8 @@ pub enum RiskLevel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LockEntry {
     pub pid: u32,
+    #[serde(default)]
+    pub started_at: Option<u64>,        // 区分同一 PID 的不同进程
     pub ppid: Option<u32>,
     pub name: String,                   // 进程名，如 "wps.exe" / "bash"
     pub exe_path: Option<PathBuf>,
@@ -234,6 +241,8 @@ pub struct LockEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanResult {
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_error: Option<String>,    // 设备采样失败时保留原因
     pub entries: Vec<LockEntry>,
     pub device_write_bps: u64,          // 目标设备实时写入速率 (Bytes/s)
     pub in_flight_io: u64,              // 设备未完成在途 I/O 数量
@@ -301,9 +310,9 @@ pub trait VolumeEjector: Send + Sync {
 > 对处于阻塞读写的**命名管道（Named Pipe）**句柄调用 `NtQueryObject(ObjectNameInformation)` 或 `GetFinalPathNameByHandleW` 会导致线程**永久挂起（无法取消）**！
 >
 > **强制实现方案**：
-> 1. 仅处理 `ObjectTypeIndex` 等于 `File` 类型的句柄（启动时用自身打开一个临时文件动态探测当前系统版本的 `File` 类型索引，**严禁硬编码索引号**，因为 Win7/Win10/Win11 索引值不同！）。
+> 1. 以只读方式打开当前可执行文件，动态探测 `File` 类型索引，仅处理对应的文件句柄。
 > 2. `DuplicateHandle` 复制句柄后，立即调用 `GetFileType(dup)`，**仅保留 `FILE_TYPE_DISK`**，直接丢弃 `FILE_TYPE_PIPE` 和 `FILE_TYPE_CHAR`。
-> 3. 即使经过 `FILE_TYPE_DISK` 过滤，仍将路径解析放入**固定大小的 Worker 线程池**并设置单次 **50ms 超时**；超时句柄直接跳过并记录日志，确保主扫描永不卡死。
+> 3. 线程池对每个磁盘句柄的路径解析设置 **50 ms** 超时。超时或解析失败时报告扫描不完整，阻止依赖该结果的操作。超时线程退出后恢复可用容量。
 
 - **访问模式判定**：读取 `SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX.GrantedAccess`：
   - 若包含 `FILE_WRITE_DATA (0x0002)`、`FILE_APPEND_DATA (0x0004)` 或 `GENERIC_WRITE (0x40000000)` → `AccessMode::Write`。
@@ -315,18 +324,15 @@ pub trait VolumeEjector: Send + Sync {
 - **进程级**：`GetProcessIoCounters(hProcess)` 采样 `WriteTransferCount` 增量。
 
 ### 5.4 分级释放与资源管理器无痛处理
-1. **资源管理器特殊处理（绝不杀 `explorer.exe`）**：通过 COM 接口 `IShellWindows` 遍历所有已打开的资源管理器窗口，获取 `IWebBrowserApp::get_LocationURL`，若路径位于目标盘符下，调用 `Quit()` 仅关闭该窗口/标签。
-2. **温和关闭**：枚举该 PID 顶层窗口发送 `PostMessageW(hwnd, WM_CLOSE, 0, 0)`，轮询 1.5s 检查进程退出或句柄释放。
-3. **进阶仅关句柄（可选）**：仅对 `AccessMode::ReadOnly` 或用户显式勾选的句柄，通过 `DuplicateHandle(..., DUPLICATE_CLOSE_SOURCE)` 断开单个句柄。
-4. **强制终止**：确认 `RiskLevel != ActiveWrite`（或用户强制二次确认）后执行 `TerminateProcess`。
+1. 使用 `IShellWindows` 枚举资源管理器窗口，只对目标目录或所选卷范围内的窗口调用 `Quit()`。未能关闭任何匹配窗口时提示手动处理，保留 `explorer.exe` 进程。
+2. 温和关闭会向可见顶层窗口发送 `WM_CLOSE`，最多等待 1.5 秒。失败时不会自动断开句柄。
+3. 手动断开句柄前重新扫描目标，核实进程启动时间、占用路径和句柄值，仅允许已确认的只读句柄。
+4. 强制终止需要明确选择。系统关键进程、访问权限未知、设备写入状态未知或存在活跃写入时禁止终止，`--force` 也不能覆盖这些检查。
 
 ### 5.5 强制刷盘与安全弹出
-按严格顺序执行：
-1. 打开卷 `\\.\E:`（`GENERIC_READ | GENERIC_WRITE`），调用 **`FlushFileBuffers(hVolume)`** 刷空内核脏缓存。
-2. `DeviceIoControl` 执行 **`FSCTL_LOCK_VOLUME`**（成功即证明 100% 无残留占用）→ **`FSCTL_DISMOUNT_VOLUME`**。
-3. 硬件弹出：
-   - **光驱**：调用 **`IOCTL_STORAGE_EJECT_MEDIA`** 弹出光盘托盘。
-   - **U 盘 / 移动硬盘**：通过 `IOCTL_STORAGE_GET_DEVICE_NUMBER` + `SetupDi*` 找到对应的 `DEVINST` 节点，向上定位至可移除父设备节点，调用 **`CM_Request_Device_EjectW`**（与 Windows 原生“安全删除硬件”完全等价，触发硬盘磁头归位与 USB 端口下电）。
+1. 枚举同一物理盘上可识别的卷，逐卷打开句柄并核对设备号，调用 `FlushFileBuffers` 刷盘。
+2. 所有相关卷均通过 `FSCTL_LOCK_VOLUME` 后，才逐个执行 `FSCTL_DISMOUNT_VOLUME`。刷盘、锁定或卸载失败时停止并返回错误。
+3. 光驱使用 `IOCTL_STORAGE_EJECT_MEDIA` 弹仓。磁盘通过设备号定位 PnP 节点，调用 `CM_Request_Device_EjectW` 请求系统安全移除。系统确认移除后才能报告成功，实际断电取决于硬件。
 
 ### 5.6 Windows 7（含 32 位 `i686`）专项兼容规范
 - **编译链处理**：Rust 1.78+ 标准库默认引入了 Win8/Win10 API（如 `ProcessPrng`、`WaitOnAddress`）。发布构建需按架构分别接入 **`YY-Thunks`**（`x64` 与 `x86` 对应 `.obj`）或使用 Win7 兼容 target（`x86_64-win7-windows-msvc` / `i686-win7-windows-msvc`），将高版本 API 自动降级桥接到 Win7 系统库。
@@ -339,12 +345,11 @@ pub trait VolumeEjector: Send + Sync {
 ## 6. Linux 平台（UOS / 银河麒麟）实现规范
 
 ### 6.1 无 `root` 权限策略与能力边界
-- **普通桌面用户免 root 全链路**：
-  - 设备枚举、热插拔监听、磁盘写流量读取（`/sys/block/*/stat`）、当前用户所有进程句柄扫描（`/proc/<pid>/fd*`）、优雅/强制关闭自己进程、`syncfs` 刷盘、`UDisks2` 安全卸载/光驱弹仓/移动硬盘断电——**全部无需 root 密码即可直接完成**。
+- 默认用当前用户身份枚举设备、扫描可访问的进程和读取写入计数器。卸载、弹仓及断电受 UDisks2 和系统授权策略限制。Linux 文件管理器窗口需要用户手动关闭，程序不会为此终止文件管理器进程。
 - **遇系统级（root）占用时的降级体验**：
   - 扫描 `/proc` 时记录返回 `EACCES` 的进程数 `inaccessible_process_count`。
   - 当 `UDisks2 Unmount` 报错 `org.freedesktop.UDisks2.Error.DeviceBusy`，但当前用户占用列表为空时：
-    - 提示用户：“当前登录用户下无占用程序，可能是系统后台服务（如杀毒软件、安全审计或系统索引）正在读取该设备，请等待数秒后重试。”
+    - 保留系统拒绝操作的原因，提示可能存在无法访问的进程。
     - 仅当检测到系统存在可用 `pkexec` 且用户点击「管理员深度扫描」时，才尝试提权调用 `unhold-cli scan --json`。
 
 ### 6.2 设备枚举与热插拔（纯 Rust `zbus`）
@@ -356,27 +361,29 @@ pub trait VolumeEjector: Send + Sync {
 
 ### 6.3 占用扫描（零依赖 `/proc` 解析器）
 遍历 `/proc` 下所有纯数字 PID 目录（仅需几十毫秒）：
-1. **权限快筛**：先查目录 `uid`，非本用户且无权读 `fd` 则 `inaccessible_process_count += 1` 后跳过。
+1. 通过目录 `uid` 判断进程归属，读取 `fd` 目录被拒绝时增加 `inaccessible_process_count` 并跳过该进程。
 2. **工作目录占用**：`fs::read_link("/proc/<pid>/cwd")`，若以目标挂载点/目录为前缀 → 记为 `AccessMode::WorkingDir`（绿色低风险）。
 3. **打开文件句柄与读写权限**：
    - 遍历 `/proc/<pid>/fd/*`，`read_link` 检查是否命中目标路径。
    - 命中后读取 `/proc/<pid>/fdinfo/<fd>`，解析 `flags:` 后的八进制数：
      - `flags & 0o3 == 0o0` (`O_RDONLY`) → `AccessMode::ReadOnly`
      - `flags & 0o3 != 0o0` (`O_WRONLY` / `O_RDWR`) → `AccessMode::Write`
+     - 无法读取或解析权限时标记 `AccessMode::Unknown`，禁止自动释放。
 4. **内存映射文件**：解析 `/proc/<pid>/maps`，若映射路径命中目标且权限段含 `w` → `Write`，否则 → `MemoryMapped`。
-5. **进程元数据**：从 `/proc/<pid>/stat` 提取 `ppid`（构建父进程树），从 `/proc/<pid>/comm` 和 `cmdline` 提取进程名与启动命令。
+5. 从 `/proc/<pid>/stat` 提取父进程 ID 和启动时间，从 `comm` 和 `exe` 获取进程名和程序路径。发送退出信号前再次核对启动时间。
 
 ### 6.4 写流量检测（`/sys/block`）
 读取 `/sys/block/<dev_name>/stat`（空格分隔的 11+ 个字段）：
 - 字段 7（0-indexed 为 `6`）：`sectors_written`（每扇区 512 字节）。间隔 500ms 采样两次计算实时写入字节速率 `device_write_bps`。
-- 字段 9（0-indexed 为 `8`）：`in_flight`（当前硬件队列中正在进行的 I/O 数）。只要 `device_write_bps > 0 || in_flight > 0`，即判定存在活跃磁盘活动。
+- 字段 9（下标 `8`）为在途 I/O 数。没有写入增量时，采样首尾均有未完成请求才上报队列。设备扫描会结合占用权限和跳过的进程判断，避免将已知的纯读取误报为写入。采样失败时保留已有的进程写入证据，设备写入状态显示为未知。
 
 ### 6.5 刷盘、安全卸载、弹仓与硬盘断电
 1. **精准刷盘**：对每个待卸载挂载点以 `O_RDONLY | O_DIRECTORY` 打开 fd，调用 **`libc::syncfs(fd)`**（仅刷目标分区脏页，不会像全局 `sync()` 那样卡住整个系统）。
 2. **D-Bus 安全卸载**：对同一物理盘下所有已挂载 `Filesystem` 依次调用 `UDisks2.Filesystem.Unmount(options)`。
 3. **硬件弹出 / 断电**：
    - 若 `Drive.Optical == true` 且 `Ejectable == true` → 调用 `UDisks2.Drive.Eject`（触发物理光驱弹仓；兜底可用 `ioctl(fd, CDROMEJECT)`）。
-   - 若 `Drive.CanPowerOff == true` → 调用 `UDisks2.Drive.PowerOff`（让 USB 移动硬盘磁头归位、电机停转、USB 端口下电）。
+   - 非光驱设备支持 `Drive.CanPowerOff` 时调用 `UDisks2.Drive.PowerOff`。不支持断电时仅报告卸载结果。
+4. 卸载中断、弹仓或断电失败以及修复结束后，按逆序尝试重新挂载本次已卸载的分区。恢复失败时汇总各分区错误并保留原始错误。
 
 ### 6.6 国产桌面与多架构适配细节
 - **托盘协议**：使用纯 Rust 的 **`ksni`**（D-Bus `org.kde.StatusNotifierWatcher` 协议），实测兼容 UOS（DDE 桌面）与银河麒麟（UKUI 桌面），彻底告别 `libappindicator` 缺失报错。
@@ -393,12 +400,12 @@ pub trait VolumeEjector: Send + Sync {
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `unhold devices [--json]` | 列出当前所有可移动外设（U 盘、移动硬盘、光驱）及挂载状态 |
-| `unhold scan <path_or_drive> [--json]` | 扫描文件、文件夹或整盘占用进程，附带父进程树与读写风险评级 |
-| `unhold probe <drive> [--ms 500] [--json]` | 检测指定磁盘当前实时写入速率与在途 I/O |
-| `unhold release --pid <PID> --mode <window\|graceful\|handle\|kill>` | 按指定温和级别释放占用 |
-| `unhold eject <drive> [--release-safe] [--force]` | 执行刷盘并安全弹出设备；`--release-safe` 自动温和释放绿色低风险占用 |
-| `unhold delete <path> [--trash] [--release-safe]` | 检测并释放文件占用后安全删除（`--trash` 移入回收站） |
+| `unhold-cli devices [--json]` | 列出当前所有可移动外设（U 盘、移动硬盘、光驱）及挂载状态 |
+| `unhold-cli scan <目标> [--device\|--path-only] [--elevate] [--json]` | 扫描文件、文件夹或整盘占用进程。可限定设备或路径，或请求管理员扫描 |
+| `unhold-cli probe <drive> [--ms 500] [--json]` | 检测指定磁盘当前实时写入速率与在途 I/O |
+| `unhold-cli release --pid <PID> --path <目标> --mode <window\|graceful\|handle\|kill>` | 重新核实占用和进程后，按指定方式释放。断开只读句柄时需指定 `--handles` |
+| `unhold-cli eject <drive> [--release-safe] [--force]` | 刷盘并尝试安全弹出设备。`--release-safe` 仅尝试温和关闭。`--force` 在温和关闭失败且复查通过后可能强制结束进程，未保存的工作可能丢失 |
+| `unhold-cli delete <path> [--trash] [--release-safe]` | 检测并释放文件占用后安全删除（`--trash` 移入回收站） |
 
 ### 统一退出码规范
 - `0`：操作完全成功
@@ -468,8 +475,8 @@ exec "$APP_DIR/bin/unhold" "$@"
 
 | 发布包名 | 目标环境 | 构建环境要求 |
 | :--- | :--- | :--- |
-| `unhold-vX.Y-windows-x64.exe` | Win7 SP1 / Win10 / Win11 (64 位) | Windows MSVC (`x86_64`) + `YY-Thunks` + `VC-LTL` |
-| `unhold-vX.Y-windows-x86.exe` | Win7 SP1 / Win10 (32 位) | Windows MSVC (`i686`) + `YY-Thunks (x86)` + `VC-LTL` |
+| `unhold-windows-x64.zip` | Win7 SP1 / Win10 / Win11 (64 位) | Windows MSVC (`x86_64`) + `YY-Thunks`，可选 `VC-LTL` |
+| `unhold-windows-x86.zip` | Win7 SP1 / Win10 (32 位) | Windows MSVC (`i686`) + `YY-Thunks (x86)`，可选 `VC-LTL` |
 | `unhold-vX.Y-linux-x86_64.tar.gz` | UOS / 银河麒麟 / 主流 Linux (x64) | Debian 10 (glibc 2.28) 容器编译 |
 | `unhold-vX.Y-linux-aarch64.tar.gz` | 飞腾 / 鲲鹏 (UOS / 银河麒麟) | Debian 10 ARM64 (glibc 2.28) 容器编译 |
 | `unhold-vX.Y-linux-loongarch64.tar.gz` | 龙芯新世界 (3A6000 / 新版系统) | `loongarch64-unknown-linux-gnu` 工具链 |
@@ -523,8 +530,8 @@ exec "$APP_DIR/bin/unhold" "$@"
 ## 10. 测试矩阵与分阶段开发路线图
 
 ### 10.1 关键测试用例（防回归必测）
-1. **死锁压测（Windows）**：后台刻意启动挂起读写的命名管道服务，执行全盘 `unhold scan`，验证扫描在 300ms 内正常返回且无线程泄漏。
-2. **活跃写入拦截测试**：向 U 盘持续拷贝 2GB 大文件（或 `dd` 持续写入），触发 `unhold eject`，验证必须触发 **红色高危拦截** 并准确显示写入速率。
+1. **死锁压测（Windows）** 在测试辅助进程确认命名管道就绪后，执行 `unhold-cli scan --path-only <测试目录>`，验证扫描在 3 秒内返回，并独立检查超时线程结束后能恢复容量。
+2. **活跃写入拦截测试** 通过模拟引擎让首次弹出遇到占用并报告写入，验证 `unhold-cli eject` 使用的核心流程会中止释放和重试，保留写入速率。
 3. **只读 / CWD 温和释放测试**：
    - 终端 `cd` 进入 U 盘目录 → 识别为绿色 `WorkingDir`。
    - Windows 资源管理器打开 U 盘目录 → 验证仅关闭该窗口且 **桌面任务栏（`explorer.exe`）不重启**。

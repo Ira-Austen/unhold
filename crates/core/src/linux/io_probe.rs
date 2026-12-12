@@ -12,41 +12,26 @@ pub fn probe_device_write(
     duration_ms: u64,
 ) -> Result<IoProbeSample, UnholdError> {
     let dur = duration_ms.clamp(100, 5000);
-    let Some(ref dev_name) = device.block_device else {
-        return Ok(IoProbeSample {
-            write_bytes_per_sec: 0,
-            in_flight_io: 0,
-            sample_duration_ms: dur,
-            pending_dirty_bytes: 0,
-        });
+    let dev_name = device
+        .block_device
+        .as_deref()
+        .ok_or_else(|| UnholdError::NotFound("缺少块设备名".into()))?;
+    let stat_path = format!("/sys/block/{}/stat", dev_name.trim_start_matches("/dev/"));
+    let sample = || {
+        read_block_stat(&stat_path)
+            .ok_or_else(|| UnholdError::System(format!("无法读取 {stat_path}")))
     };
-
-    let clean_name = dev_name.trim_start_matches("/dev/");
-    let stat_path = format!("/sys/block/{clean_name}/stat");
-
-    let Some((sectors1, inflight1)) = read_block_stat(&stat_path) else {
-        return Ok(IoProbeSample {
-            write_bytes_per_sec: 0,
-            in_flight_io: 0,
-            sample_duration_ms: dur,
-            pending_dirty_bytes: 0,
-        });
-    };
+    let (sectors1, inflight1) = sample()?;
 
     let start = Instant::now();
     thread::sleep(Duration::from_millis(dur));
     let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
 
-    let Some((sectors2, inflight2)) = read_block_stat(&stat_path) else {
-        return Ok(IoProbeSample {
-            write_bytes_per_sec: 0,
-            in_flight_io: inflight1,
-            sample_duration_ms: elapsed_ms,
-            pending_dirty_bytes: read_pending_dirty_bytes(),
-        });
-    };
-
-    let delta_bytes = sectors2.saturating_sub(sectors1).saturating_mul(SECTOR_BYTES);
+    let (sectors2, inflight2) = sample()?;
+    let delta_bytes = sectors2
+        .checked_sub(sectors1)
+        .ok_or_else(|| UnholdError::System("设备计数器已重置".into()))?
+        .saturating_mul(SECTOR_BYTES);
     let write_bps = delta_bytes.saturating_mul(1000) / elapsed_ms;
     // /sys/block/<dev>/stat 的 in_flight 包含读请求与瞬时 syncfs 抖动：
     // 仅当有实际写入字节，或整个采样窗口首尾均持续存在未完成队列时才上报在途 I/O

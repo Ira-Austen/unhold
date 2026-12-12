@@ -25,31 +25,32 @@ pub fn repair_device(device: &RemovableDevice, fast: bool) -> Result<RepairOutco
         )));
     }
 
-    // 1. 先刷盘，防止脏页未落盘就被卸载
-    let _ = eject::flush_device_cache(device);
+    eject::flush_device_cache(device)?;
+    crate::mount_cycle::with_unmounted(
+        &info.filesystem_paths,
+        crate::mount_cycle::MountPolicy::Restore,
+        udisks::unmount_filesystem,
+        |path| udisks::mount_filesystem(path).map(drop),
+        || repair_partitions(device, &info, fast),
+    )
+}
 
-    // 记录修复前已挂载的分区，修复完成后自动重新挂载
-    let previously_mounted: Vec<String> = info
-        .partitions
-        .iter()
-        .filter(|p| !p.mount_points.is_empty())
-        .map(|p| p.object_path.clone())
-        .collect();
-
-    for fs_path in &previously_mounted {
-        udisks::unmount_filesystem(fs_path)?;
-    }
-
+fn repair_partitions(
+    device: &RemovableDevice,
+    info: &udisks::DriveInfo,
+    fast: bool,
+) -> Result<RepairOutcome, UnholdError> {
     let is_root = unsafe { libc::geteuid() == 0 };
     let pkexec = if is_root {
         None
     } else {
-        Some(find_bin(&["/usr/bin/pkexec", "/bin/pkexec"]).ok_or_else(|| {
-            remount_all(&previously_mounted);
-            UnholdError::PermissionDenied(
-                "修复文件系统需要管理员权限，但系统未安装 pkexec".into(),
-            )
-        })?)
+        Some(
+            find_bin(&["/usr/bin/pkexec", "/bin/pkexec"]).ok_or_else(|| {
+                UnholdError::PermissionDenied(
+                    "修复文件系统需要管理员权限，但系统未安装 pkexec".into(),
+                )
+            })?,
+        )
     };
 
     let mut report_lines = Vec::new();
@@ -62,6 +63,7 @@ pub fn repair_device(device: &RemovableDevice, fast: bool) -> Result<RepairOutco
         let dev_str = part.device_node.to_string_lossy().to_string();
 
         let Some((tool_name, args, is_ntfs)) = select_repair_command(&fs, &dev_str, fast) else {
+            had_error = true;
             report_lines.push(format!(
                 "• {dev_str} ({}): 暂不支持自动修复该文件系统，已跳过",
                 if fs.is_empty() { "未知" } else { &fs }
@@ -84,13 +86,9 @@ pub fn repair_device(device: &RemovableDevice, fast: bool) -> Result<RepairOutco
         let res = run_repair_tool(pkexec, tool_path, &args);
         match res {
             Ok((code, output_text)) => {
-                // fsck / e2fsck 约定：0 = 无错误，1 = 已成功修复错误，2 = 已修复（部分情况）
-                // ntfsfix：0 = 成功
-                let ok = if is_ntfs {
-                    code == 0
-                } else {
-                    code == 0 || code == 1 || code == 2
-                };
+                // 工具的非零状态含义不同，无法确认时保留状态码与原始输出。
+                let ok = code == 0
+                    || (code == 1 && matches!(tool_name, "e2fsck" | "fsck.vfat" | "fsck.exfat"));
                 if ok {
                     repaired_count += 1;
                     let note = if code == 0 {
@@ -100,10 +98,8 @@ pub fn repair_device(device: &RemovableDevice, fast: bool) -> Result<RepairOutco
                     };
                     report_lines.push(format!("• {dev_str} ({fs}): {note}"));
                 } else if code == 126 || code == 127 {
-                    remount_all(&previously_mounted);
-                    return Err(UnholdError::PermissionDenied(
-                        "已取消管理员授权，未执行磁盘修复".into(),
-                    ));
+                    report_lines.push(format!("• {dev_str} 未获得管理员授权，已停止后续修复"));
+                    return Err(UnholdError::PermissionDenied(report_lines.join("\n")));
                 } else {
                     had_error = true;
                     report_lines.push(format!(
@@ -123,9 +119,6 @@ pub fn repair_device(device: &RemovableDevice, fast: bool) -> Result<RepairOutco
         }
     }
 
-    // 3. 修复完成后尝试重新挂载原有分区
-    remount_all(&previously_mounted);
-
     if had_ntfs {
         report_lines.push(
             "\n提示：Linux 下的 ntfsfix 仅用于清除 NTFS 脏标志与修复基础日志（可恢复 UOS 正常读写）；如在 Windows 仍提示错误，建议插到 Windows 执行一次原生 chkdsk /f 做深度修复。"
@@ -135,9 +128,9 @@ pub fn repair_device(device: &RemovableDevice, fast: bool) -> Result<RepairOutco
 
     let summary = if repaired_count > 0 && !had_error {
         if had_ntfs {
-            "已完成 NTFS 脏位清理与基础修复，分区已重新挂载".into()
+            "已完成 NTFS 脏位清理与基础修复".into()
         } else {
-            format!("已完成 {repaired_count} 个分区的扫描与修复，分区已重新挂载")
+            format!("已完成 {repaired_count} 个分区的扫描与修复")
         }
     } else if repaired_count > 0 {
         "部分分区已完成修复，详情请查看报告".into()
@@ -147,7 +140,7 @@ pub fn repair_device(device: &RemovableDevice, fast: bool) -> Result<RepairOutco
 
     Ok(RepairOutcome {
         device_id: device.id.clone(),
-        repaired: repaired_count > 0,
+        repaired: repaired_count > 0 && !had_error,
         launched_external: false,
         summary,
         details: report_lines.join("\n"),
@@ -173,9 +166,7 @@ fn select_repair_command(
             };
             Some(("e2fsck", args, false))
         }
-        "ntfs" | "ntfs3" | "ntfs-3g" => {
-            Some(("ntfsfix", vec!["-d".into(), dev_node.into()], true))
-        }
+        "ntfs" | "ntfs3" | "ntfs-3g" => Some(("ntfsfix", vec!["-d".into(), dev_node.into()], true)),
         _ => None,
     }
 }
@@ -233,12 +224,6 @@ fn run_repair_tool(
         return exec_once(&args[1..]);
     }
     Ok(res)
-}
-
-fn remount_all(fs_paths: &[String]) {
-    for path in fs_paths {
-        let _ = udisks::mount_filesystem(path);
-    }
 }
 
 fn compact_output(raw: &str, max_lines: usize) -> String {

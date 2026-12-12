@@ -2,21 +2,22 @@ mod elevate;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use unhold_core::model::{
-    format_bytes, format_rate, LockTarget, ReleaseAction, RiskLevel, ScanResult, UnholdError,
+    LockTarget, ReleaseAction, RiskLevel, ScanResult, UnholdError, format_bytes, format_rate,
 };
 use unhold_core::risk::build_process_tree;
-use unhold_core::traits::{DeviceProvider, IoActivityProbe, LockScanner};
+use unhold_core::traits::{DeviceProvider, IoActivityProbe};
 use unhold_core::{
-    is_wow64_environment, release_pid, resolve_device, safe_delete_path, safe_eject_device,
-    PlatformEngine, SafeEjectOptions,
+    PlatformEngine, SafeEjectOptions, is_wow64_environment, release_pid, resolve_device,
+    safe_delete_path, safe_eject_device,
 };
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "unhold",
+    name = "unhold-cli",
     version,
     about = "unhold（松手 / 解占）：外置存储安全弹出与文件占用解除命令行工具"
 )]
@@ -45,6 +46,12 @@ enum Commands {
         /// 权限不足时通过 UAC / pkexec 发起管理员深度扫描
         #[arg(long)]
         elevate: bool,
+        /// 仅扫描文件或目录，保留原路径范围
+        #[arg(long, conflicts_with = "device")]
+        path_only: bool,
+        /// 只允许设备目标，设备已移除时直接报错
+        #[arg(long)]
+        device: bool,
     },
 
     /// 检测指定磁盘当前实时写入速率与在途 I/O
@@ -56,7 +63,7 @@ enum Commands {
         ms: u64,
     },
 
-    /// 按指定温和级别释放占用进程
+    /// 核对目标和进程身份后按指定方式释放占用
     Release {
         #[arg(long)]
         pid: u32,
@@ -65,10 +72,10 @@ enum Commands {
         /// 仅 mode=handle 时使用，逗号分隔的句柄值（支持 0x 十六进制或十进制）
         #[arg(long)]
         handles: Option<String>,
-        /// 仅 mode=window 时使用，目标盘符或路径
+        /// 释放前用于重新核对占用的目标盘符或路径
         #[arg(long)]
-        path: Option<PathBuf>,
-        /// 可选进程名（用于关键进程保护校验）
+        path: PathBuf,
+        /// 可选进程名，必须与扫描结果匹配
         #[arg(long)]
         name: Option<String>,
     },
@@ -77,10 +84,10 @@ enum Commands {
     Eject {
         /// 盘符或设备路径
         drive: String,
-        /// 自动温和释放绿色低风险占用与文件管理器窗口
+        /// 尝试温和关闭当前用户的空闲占用与目标文件管理器窗口
         #[arg(long)]
         release_safe: bool,
-        /// 允许释放静止的黄色谨慎占用（仍严格拦截红色活跃写入）
+        /// 温和关闭失败时允许强制结束空闲的谨慎级进程，可能丢失未保存的内容
         #[arg(long)]
         force: bool,
         /// 写流量采样时间（毫秒）
@@ -120,12 +127,12 @@ impl From<ReleaseModeArg> for ReleaseAction {
 }
 
 #[derive(Serialize)]
-struct JsonErrorEnvelope {
+struct JsonErrorEnvelope<'a> {
     ok: bool,
     exit_code: i32,
     error: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    scan: Option<ScanResult>,
+    scan: Option<&'a ScanResult>,
 }
 
 fn main() -> ExitCode {
@@ -149,16 +156,18 @@ fn main() -> ExitCode {
 
     match run(cli) {
         Ok(rendered) => {
-            emit_output(&rendered, output_file.as_ref());
+            if let Err(e) = emit_output(&rendered, output_file.as_ref()) {
+                eprintln!("写入输出失败，{e}");
+                return ExitCode::FAILURE;
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
             let code = err.exit_code();
             if json_mode {
                 let scan = match &err {
-                    UnholdError::Busy { scan, .. } | UnholdError::ActiveWriteBlocked { scan, .. } => {
-                        scan.as_deref().cloned()
-                    }
+                    UnholdError::Busy { scan, .. }
+                    | UnholdError::ActiveWriteBlocked { scan, .. } => scan.as_deref(),
                     _ => None,
                 };
                 let envelope = JsonErrorEnvelope {
@@ -167,9 +176,17 @@ fn main() -> ExitCode {
                     error: err.to_string(),
                     scan,
                 };
-                let payload = serde_json::to_string_pretty(&envelope)
-                    .unwrap_or_else(|_| format!("{{\"ok\":false,\"error\":\"{err}\"}}"));
-                emit_output(&payload, output_file.as_ref());
+                let payload = serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| {
+                    serde_json::json!({
+                        "ok": false,
+                        "exit_code": code,
+                        "error": envelope.error,
+                    })
+                    .to_string()
+                });
+                if let Err(e) = emit_output(&payload, output_file.as_ref()) {
+                    eprintln!("写入错误报告失败，{e}。原错误为 {err}");
+                }
             } else {
                 eprintln!("错误: {err}");
                 if let UnholdError::Busy { scan: Some(s), .. }
@@ -183,12 +200,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn emit_output(text: &str, output_file: Option<&PathBuf>) {
+fn emit_output(text: &str, output_file: Option<&PathBuf>) -> std::io::Result<()> {
     if let Some(path) = output_file {
-        let _ = std::fs::write(path, text);
-    } else {
-        println!("{text}");
+        return std::fs::write(path, text);
     }
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{text}")?;
+    stdout.flush()
 }
 
 fn run(cli: Cli) -> Result<String, UnholdError> {
@@ -226,31 +244,45 @@ fn run(cli: Cli) -> Result<String, UnholdError> {
                     d.id,
                     d.display_name,
                     d.kind.label_zh(),
-                    if mounts.is_empty() { "未挂载" } else { &mounts },
+                    if mounts.is_empty() {
+                        "未挂载"
+                    } else {
+                        &mounts
+                    },
                     space
                 ));
             }
             Ok(lines.join("\n"))
         }
 
-        Commands::Scan { target, elevate } => {
-            if elevate {
-                let raw_json = elevate::run_elevated_cli(&["scan".into(), target])?;
-                if json {
-                    return Ok(raw_json);
+        Commands::Scan {
+            target,
+            elevate,
+            path_only,
+            device,
+        } => {
+            let result = if elevate {
+                let mut args = vec!["scan".to_string()];
+                if path_only {
+                    args.push("--path-only".into());
                 }
-                let parsed: ScanResult = serde_json::from_str(&raw_json)
-                    .map_err(|e| UnholdError::System(format!("解析提权扫描结果失败: {e}")))?;
-                return Ok(format_scan_human(&parsed));
-            }
-
-            let lock_target = if let Ok(dev) = resolve_device(&engine, &target) {
-                LockTarget::Device(dev)
+                if device {
+                    args.push("--device".into());
+                }
+                args.push(target);
+                let raw = elevate::run_elevated_cli(&args)?;
+                serde_json::from_str::<ScanResult>(&raw)
+                    .map_err(|e| UnholdError::System(format!("解析提权扫描结果失败，{e}")))?
             } else {
-                LockTarget::from_path(&target)
+                let target = if path_only {
+                    LockTarget::from_path(target)
+                } else if device {
+                    LockTarget::Device(resolve_device(&engine, &target)?)
+                } else {
+                    unhold_core::resolve_target(&engine, &target)?
+                };
+                unhold_core::scan_with_activity(&engine, &target, 500)?
             };
-
-            let result = engine.scan(&lock_target)?;
             if json {
                 to_json(&result)
             } else {
@@ -264,8 +296,10 @@ fn run(cli: Cli) -> Result<String, UnholdError> {
             if json {
                 to_json(&sample)
             } else {
-                let status = if sample.is_active() {
+                let status = if sample.write_bytes_per_sec > 0 {
                     "活跃写入中 (高危)"
+                } else if sample.in_flight_io > 0 {
+                    "存在在途 I/O"
                 } else {
                     "空闲"
                 };
@@ -287,11 +321,19 @@ fn run(cli: Cli) -> Result<String, UnholdError> {
             path,
             name,
         } => {
-            let raw_handles = handles
-                .as_deref()
-                .map(parse_handles)
-                .unwrap_or_default();
-            let paths = path.into_iter().collect();
+            let raw_handles = match (mode, handles) {
+                (ReleaseModeArg::Handle, Some(raw)) => parse_handles(&raw)?,
+                (ReleaseModeArg::Handle, None) => {
+                    return Err(UnholdError::System("断开句柄必须指定 --handles".into()));
+                }
+                (_, Some(_)) => {
+                    return Err(UnholdError::System(
+                        "--handles 仅适用于 --mode handle".into(),
+                    ));
+                }
+                (_, None) => Vec::new(),
+            };
+            let paths = vec![path];
             let action: ReleaseAction = mode.into();
             release_pid(&engine, pid, name, action, raw_handles, paths)?;
             if json {
@@ -348,15 +390,17 @@ fn run(cli: Cli) -> Result<String, UnholdError> {
     }
 }
 
-fn parse_handles(raw: &str) -> Vec<u64> {
+fn parse_handles(raw: &str) -> Result<Vec<u64>, UnholdError> {
     raw.split(',')
-        .filter_map(|part| {
+        .map(|part| {
             let s = part.trim();
             if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
                 u64::from_str_radix(hex, 16).ok()
             } else {
                 s.parse::<u64>().ok()
             }
+            .filter(|h| *h != 0)
+            .ok_or_else(|| UnholdError::System(format!("无效句柄值 {s:?}")))
         })
         .collect()
 }
@@ -367,25 +411,20 @@ fn to_json<T: Serialize>(val: &T) -> Result<String, UnholdError> {
 }
 
 fn format_scan_human(scan: &ScanResult) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "目标: {} | 占用进程: {} | 写速率: {} | 在途 I/O: {} | 耗时: {} ms",
-        scan.target,
-        scan.entries.len(),
-        format_rate(scan.device_write_bps),
-        scan.in_flight_io,
-        scan.scan_duration_ms
-    ));
+    let mut lines = vec![unhold_core::format_scan_summary(scan)];
 
+    if let Some(err) = &scan.probe_error {
+        lines.push(format!("设备写入状态未知，{err}"));
+    }
     if scan.inaccessible_process_count > 0 {
         lines.push(format!(
-            "提示: 因当前为普通用户权限，跳过了 {} 个高权限系统进程（可加 --elevate 进行深度扫描）。",
+            "有 {} 个进程无法访问，扫描结果可能不完整。普通用户可加 --elevate 进行深度扫描。",
             scan.inaccessible_process_count
         ));
     }
 
     if scan.entries.is_empty() {
-        lines.push("未发现当前用户下的占用进程。".into());
+        lines.push("在可访问的进程中未发现占用。".into());
         return lines.join("\n");
     }
 
@@ -417,9 +456,7 @@ fn format_scan_human(scan: &ScanResult) -> String {
             "{indent}{badge} {} (PID {}, PPID {}){} | {}{}{}",
             e.name,
             e.pid,
-            e.ppid
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "-".into()),
+            e.ppid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
             critical,
             e.access_mode.label_zh(),
             rate,
@@ -428,4 +465,31 @@ fn format_scan_human(scan: &ScanResult) -> String {
     }
 
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn invalid_output_fails() {
+        let path = std::env::temp_dir()
+            .join(format!("unhold-no-such-dir-{}", std::process::id()))
+            .join("result.json");
+        assert!(emit_output("{}", Some(&path)).is_err());
+    }
+    #[test]
+    fn scan_modes_are_exclusive() {
+        assert!(Cli::try_parse_from(["unhold", "scan", "--path-only", "--device", "x"]).is_err());
+        assert!(
+            Cli::try_parse_from(["unhold", "scan", "--path-only", "x", "--elevate", "--json"])
+                .is_ok()
+        );
+    }
+    #[test]
+    fn handles_must_all_be_valid() {
+        assert_eq!(parse_handles("0x10, 24").unwrap(), [16, 24]);
+        for invalid in ["", "0", "1,", "1,xx", "0XG"] {
+            assert!(parse_handles(invalid).is_err());
+        }
+    }
 }

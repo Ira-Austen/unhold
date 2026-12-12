@@ -7,10 +7,10 @@ export component LockTable inherits Rectangle {
     in property <int> inaccessible-count: 0;
     in property <bool> is-elevated: false;
 
-    callback release-window(int);
-    callback release-graceful(int);
-    callback release-handle(int);
-    callback release-kill-request(int, string, int);
+    callback release-window(int, int);
+    callback release-graceful(int, int);
+    callback release-handle(int, int);
+    callback release-kill-request(int, string, int, int);
     callback deep-scan-clicked();
 
     background: Theme.surface;
@@ -27,7 +27,7 @@ export component LockTable inherits Rectangle {
             spacing: 8px;
 
             Text {
-                text: root.summary-text;
+                text: root.rows.length == 0 && root.inaccessible-count == 0 ? "扫描结果" : root.summary-text;
                 color: Theme.text-secondary;
                 font-size: 13px;
                 vertical-alignment: center;
@@ -47,9 +47,9 @@ export component LockTable inherits Rectangle {
             border-radius: 8px;
             background: Theme.surface-alt;
             Text {
-                text: inaccessible-count > 0 && !is-elevated
-                    ? "暂未发现占用进程（可能存在系统进程，可点击右上角提权深度扫描）"
-                    : "当前无进程占用";
+                text: inaccessible-count > 0
+                    ? (is-elevated ? "部分进程无法访问，可能仍有占用" : "部分进程无法访问，可点击右上角提权深度扫描")
+                    : root.summary-text;
                 color: Theme.text-secondary;
                 font-size: 13px;
                 horizontal-alignment: center;
@@ -147,27 +147,27 @@ export component LockTable inherits Rectangle {
                                 if row.is-explorer : ActionButton {
                                     label: "关闭窗口";
                                     primary: true;
-                                    enabled: row.risk-level < 2;
-                                    clicked => { root.release-window(row.pid); }
+                                    enabled: row.can-release && row.risk-level < 2;
+                                    clicked => { root.release-window(row.pid, row.batch); }
                                 }
 
                                 if !row.is-explorer && !row.is-critical : ActionButton {
                                     label: "优雅退出";
-                                    enabled: row.risk-level < 2;
-                                    clicked => { root.release-graceful(row.pid); }
+                                    enabled: row.can-release && row.risk-level < 2;
+                                    clicked => { root.release-graceful(row.pid, row.batch); }
                                 }
 
                                 if row.has-handles && row.risk-level == 0 : ActionButton {
                                     label: "断开句柄";
-                                    enabled: row.risk-level < 2;
-                                    clicked => { root.release-handle(row.pid); }
+                                    enabled: row.can-release && row.risk-level < 2;
+                                    clicked => { root.release-handle(row.pid, row.batch); }
                                 }
 
                                 if !row.is-critical : ActionButton {
                                     label: "强杀";
                                     danger: true;
-                                    enabled: row.risk-level < 2;
-                                    clicked => { root.release-kill-request(row.pid, row.name, row.risk-level); }
+                                    enabled: row.can-release && row.risk-level < 2;
+                                    clicked => { root.release-kill-request(row.pid, row.name, row.risk-level, row.batch); }
                                 }
                             }
                         }

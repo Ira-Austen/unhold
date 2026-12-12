@@ -1,39 +1,55 @@
 use crate::model::{LockEntry, ReleaseAction, UnholdError};
-use crate::windows::{extract_drive_id, OwnedHandle};
+use crate::windows::OwnedHandle;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use windows::core::{Interface, BOOL};
 use windows::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
+    CloseHandle, DUPLICATE_CLOSE_SOURCE, DuplicateHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
     WPARAM,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_DUP_HANDLE,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{IShellWindows, IWebBrowserApp, ShellWindows};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
+use windows::core::{BOOL, Interface};
 
 pub fn release_entry(entry: &LockEntry, action: ReleaseAction) -> Result<(), UnholdError> {
+    let pid = entry.pid;
+    let rights = match action {
+        ReleaseAction::CloseExplorerWindow => return close_explorer_windows(&entry.locked_paths),
+        ReleaseAction::GracefulClose => PROCESS_SYNCHRONIZE,
+        ReleaseAction::CloseHandleOnly => PROCESS_DUP_HANDLE,
+        ReleaseAction::ForceTerminate => PROCESS_TERMINATE,
+    };
+    if entry.is_system_critical {
+        return Err(UnholdError::PermissionDenied(format!(
+            "拒绝操作系统关键进程 {}",
+            entry.name
+        )));
+    }
+    // 用同一个进程句柄验证创建时间并执行操作，避免 PID 被复用。
+    let process = unsafe { OpenProcess(rights | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .ok()
+        .and_then(OwnedHandle::new)
+        .ok_or_else(|| UnholdError::PermissionDenied(format!("无法打开进程 PID {pid}")))?;
+    if entry.started_at.is_none()
+        || crate::windows::scanner::handle_start_time(&process) != entry.started_at
+    {
+        return Err(UnholdError::NotFound("进程身份已变化，请重新扫描".into()));
+    }
     match action {
-        ReleaseAction::CloseExplorerWindow => close_explorer_windows(&entry.locked_paths),
-        ReleaseAction::GracefulClose => graceful_close_pid(entry.pid),
-        ReleaseAction::CloseHandleOnly => close_handles_only(entry.pid, &entry.raw_handles),
-        ReleaseAction::ForceTerminate => {
-            if entry.is_system_critical {
-                return Err(UnholdError::PermissionDenied(format!(
-                    "拒绝强杀系统关键进程 {} (PID {})，请改用温和关闭窗口方式",
-                    entry.name, entry.pid
-                )));
-            }
-            force_terminate_pid(entry.pid)
-        }
+        ReleaseAction::CloseExplorerWindow => unreachable!(),
+        ReleaseAction::GracefulClose => graceful_close_pid(pid, &process),
+        ReleaseAction::CloseHandleOnly => close_handles_only(pid, &process, &entry.raw_handles),
+        ReleaseAction::ForceTerminate => unsafe { TerminateProcess(process.raw(), 1) }
+            .map_err(|e| UnholdError::System(format!("TerminateProcess(PID {pid}) 失败: {e}"))),
     }
 }
 
@@ -48,12 +64,10 @@ pub fn close_explorer_windows(target_paths: &[PathBuf]) -> Result<(), UnholdErro
     let prefixes: Vec<String> = target_paths
         .iter()
         .map(|p| {
-            let s = p.to_string_lossy();
-            if let Some(drive) = extract_drive_id(&s) {
-                drive.to_ascii_lowercase()
-            } else {
-                s.trim_end_matches('\\').to_ascii_lowercase()
-            }
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
         })
         .collect();
 
@@ -70,10 +84,8 @@ pub fn close_explorer_windows(target_paths: &[PathBuf]) -> Result<(), UnholdErro
         }
         let _guard = ComGuard(did_init);
 
-        let shell_windows: IShellWindows =
-            CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).map_err(|e| {
-                UnholdError::System(format!("创建 IShellWindows COM 实例失败: {e}"))
-            })?;
+        let shell_windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+            .map_err(|e| UnholdError::System(format!("创建 IShellWindows COM 实例失败: {e}")))?;
 
         let count = shell_windows
             .Count()
@@ -97,8 +109,7 @@ pub fn close_explorer_windows(target_paths: &[PathBuf]) -> Result<(), UnholdErro
                 let lower = local_path.to_ascii_lowercase();
                 let matches = prefixes.iter().any(|pref| {
                     lower == *pref
-                        || (lower.starts_with(pref)
-                            && lower[pref.len()..].starts_with('\\'))
+                        || (lower.starts_with(pref) && lower[pref.len()..].starts_with('\\'))
                 });
                 if matches && browser.Quit().is_ok() {
                     closed += 1;
@@ -107,7 +118,10 @@ pub fn close_explorer_windows(target_paths: &[PathBuf]) -> Result<(), UnholdErro
         }
 
         if closed == 0 {
-            tracing::debug!("未匹配到需要关闭的资源管理器窗口");
+            return Err(UnholdError::Busy {
+                message: "未能关闭目标路径下的资源管理器窗口，请手动关闭后重试".into(),
+                scan: None,
+            });
         }
     }
 
@@ -129,12 +143,13 @@ fn percent_decode(input: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(raw[i]);
         i += 1;
@@ -152,7 +167,7 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// 向目标 PID 的顶层窗口发送 WM_CLOSE 并等待最多 1.5s 优雅退出
-fn graceful_close_pid(pid: u32) -> Result<(), UnholdError> {
+fn graceful_close_pid(pid: u32, process: &OwnedHandle) -> Result<(), UnholdError> {
     struct EnumState {
         target_pid: u32,
         hwnds: Vec<HWND>,
@@ -191,37 +206,28 @@ fn graceful_close_pid(pid: u32) -> Result<(), UnholdError> {
         }
     }
 
-    if let Some(proc) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-        .ok()
-        .and_then(OwnedHandle::new)
-    {
-        let wait = unsafe { WaitForSingleObject(proc.raw(), 1500) };
-        if wait != WAIT_OBJECT_0 {
-            return Err(UnholdError::Busy {
-                message: format!("进程 PID {pid} 在 1.5 秒内未退出（可能正等待保存确认）"),
-                scan: None,
-            });
-        }
+    let wait = unsafe { WaitForSingleObject(process.raw(), 1500) };
+    if wait != WAIT_OBJECT_0 {
+        return Err(UnholdError::Busy {
+            message: format!("进程 PID {pid} 在 1.5 秒内未退出（可能正等待保存确认）"),
+            scan: None,
+        });
     }
-
     Ok(())
 }
 
 /// 进阶功能：仅断开目标进程中的指定句柄（DUPLICATE_CLOSE_SOURCE），不终止进程
-fn close_handles_only(pid: u32, raw_handles: &[u64]) -> Result<(), UnholdError> {
+fn close_handles_only(
+    pid: u32,
+    src_proc: &OwnedHandle,
+    raw_handles: &[u64],
+) -> Result<(), UnholdError> {
     if raw_handles.is_empty() {
         return Err(UnholdError::System("未提供待关闭的句柄值".into()));
     }
 
-    let src_proc = unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid) }
-        .ok()
-        .and_then(OwnedHandle::new)
-        .ok_or_else(|| {
-            UnholdError::PermissionDenied(format!("无权操作进程 PID {pid} 的句柄"))
-        })?;
-
     let cur_proc = unsafe { GetCurrentProcess() };
-    let mut closed_any = false;
+    let mut closed = 0;
     for &raw in raw_handles {
         let mut dup = HANDLE::default();
         let ok = unsafe {
@@ -236,7 +242,7 @@ fn close_handles_only(pid: u32, raw_handles: &[u64]) -> Result<(), UnholdError> 
             )
         };
         if ok.is_ok() {
-            closed_any = true;
+            closed += 1;
             if !dup.is_invalid() && !dup.0.is_null() {
                 unsafe {
                     let _ = CloseHandle(dup);
@@ -245,23 +251,14 @@ fn close_handles_only(pid: u32, raw_handles: &[u64]) -> Result<(), UnholdError> 
         }
     }
 
-    if closed_any {
+    if closed == raw_handles.len() {
         Ok(())
     } else {
         Err(UnholdError::System(format!(
-            "未能关闭进程 PID {pid} 的指定句柄"
+            "进程 PID {pid} 仅确认关闭 {closed}/{} 个指定句柄",
+            raw_handles.len()
         )))
     }
-}
-
-fn force_terminate_pid(pid: u32) -> Result<(), UnholdError> {
-    let proc = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }
-        .ok()
-        .and_then(OwnedHandle::new)
-        .ok_or_else(|| UnholdError::PermissionDenied(format!("无权终止进程 PID {pid}")))?;
-
-    unsafe { TerminateProcess(proc.raw(), 1) }
-        .map_err(|e| UnholdError::System(format!("TerminateProcess(PID {pid}) 失败: {e}")))
 }
 
 #[cfg(test)]
