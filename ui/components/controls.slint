@@ -14,7 +14,8 @@ export component ActionButton inherits Rectangle {
     border-radius: 7px;
     border-width: primary || danger || subtle ? 0px : 1px;
     border-color: Theme.border-strong;
-    background: !enabled ? Theme.surface-alt
+    background: danger && subtle ? (enabled && ta.has-hover ? Theme.danger-bg : transparent)
+        : !enabled ? Theme.surface-alt
         : danger ? (ta.has-hover ? #b91c1c : Theme.danger-solid)
         : primary ? (ta.has-hover ? Theme.accent-hover : Theme.accent)
         : subtle ? (ta.has-hover ? Theme.surface-alt : transparent)
@@ -29,6 +30,7 @@ export component ActionButton inherits Rectangle {
             font-size: 13px;
             font-weight: primary || danger ? 700 : 400;
             color: !enabled ? Theme.text-muted
+                : danger && subtle ? Theme.danger-fg
                 : (primary || danger ? #ffffff : Theme.text-primary);
             vertical-alignment: center;
         }

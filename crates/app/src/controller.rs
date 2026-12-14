@@ -742,12 +742,34 @@ impl AppController {
         });
     }
 
-    pub fn release_entry_by_pid(self: &Arc<Self>, batch: i32, pid: u32, action: ReleaseAction) {
-        let Some((target, entry)) = [&self.device_scan, &self.file_scan]
+    fn displayed_entry(&self, batch: i32, pid: u32) -> Option<(LockTarget, LockEntry)> {
+        let entry = [&self.device_scan, &self.file_scan]
             .into_iter()
-            .find_map(|slot| slot.lock().unwrap().lookup(batch, pid))
-        else {
+            .find_map(|slot| slot.lock().unwrap().lookup(batch, pid));
+        if entry.is_none() {
             self.set_status("扫描结果已更新，请核对后重试".into(), true);
+        }
+        entry
+    }
+
+    pub fn open_process_location(self: &Arc<Self>, batch: i32, pid: u32) {
+        let Some((_, entry)) = self.displayed_entry(batch, pid) else {
+            return;
+        };
+        let Some(path) = entry.exe_path else {
+            self.set_status("未能获取该进程的程序路径".into(), true);
+            return;
+        };
+        let ctrl = self.clone();
+        thread::spawn(move || {
+            if let Err(err) = system::open_process_location(&path) {
+                ctrl.set_status(format!("无法打开程序位置，{err}"), true);
+            }
+        });
+    }
+
+    pub fn release_entry_by_pid(self: &Arc<Self>, batch: i32, pid: u32, action: ReleaseAction) {
+        let Some((target, entry)) = self.displayed_entry(batch, pid) else {
             return;
         };
         let ctrl = self.clone();
@@ -1151,6 +1173,7 @@ fn scan_to_lock_rows(entries: &[LockEntry], batch: i32, can_release: bool) -> Ve
             LockRow {
                 pid: e.pid as i32,
                 batch,
+                has_exe_path: e.exe_path.as_ref().is_some_and(|path| path.is_absolute()),
                 can_release: can_release
                     && e.access_mode != AccessMode::Unknown
                     && e.started_at.is_some(),
@@ -1264,11 +1287,8 @@ mod tests {
         assert!(!device_to_ui(&a, None, None).probe_known);
     }
 
-    #[test]
-    fn refresh_preserves_unchanged_confirmation_and_invalidates_reused_pid() {
-        let mut slot = ScanSlot::default();
-        let first = slot.begin(LockTarget::Device(device("E:")));
-        let mut entry = LockEntry {
+    fn reader() -> LockEntry {
+        LockEntry {
             pid: 17,
             started_at: Some(1),
             ppid: None,
@@ -1282,7 +1302,32 @@ mod tests {
             write_bytes_per_sec: 0,
             locked_paths: vec![],
             raw_handles: vec![1],
-        };
+        }
+    }
+
+    #[test]
+    fn location_requires_an_absolute_executable_path_but_not_release_permission() {
+        let mut entry = reader();
+        entry
+            .locked_paths
+            .push(std::env::temp_dir().join("document.txt"));
+        let row = |e: &LockEntry| scan_to_lock_rows(std::slice::from_ref(e), 1, false).remove(0);
+        assert!(!row(&entry).has_exe_path);
+        entry.exe_path = Some("reader".into());
+        assert!(!row(&entry).has_exe_path);
+        entry.exe_path = Some(std::env::current_exe().unwrap());
+        entry.is_system_critical = true;
+        entry.risk = RiskLevel::ActiveWrite;
+        let row = row(&entry);
+        assert!(!row.can_release);
+        assert!(row.has_exe_path);
+    }
+
+    #[test]
+    fn refresh_preserves_unchanged_confirmation_and_invalidates_reused_pid() {
+        let mut slot = ScanSlot::default();
+        let first = slot.begin(LockTarget::Device(device("E:")));
+        let mut entry = reader();
         slot.finish(first.batch, vec![entry.clone()]);
         let refresh = slot.refresh().unwrap();
         assert!(slot.lookup(first.batch, 17).is_some());

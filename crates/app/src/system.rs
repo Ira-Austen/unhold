@@ -2,6 +2,25 @@
 //! - Windows: TokenElevation + HKCU\...\Run + ShellExecuteW("runas")
 //! - Linux (统信 UOS / 银河麒麟 / 主流桌面): geteuid() + ~/.config/autostart + pkexec env DISPLAY/XAUTHORITY
 
+/// 仅在用户请求时检查文件，避免在自动刷新期间访问每个进程的程序目录。
+pub fn open_process_location(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err("程序文件已移除或无法访问，请重新扫描".into());
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::show_file(path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::show_file(path)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Err("当前平台不支持打开程序位置".into())
+    }
+}
+
 /// 检测当前进程是否已具备管理员 / root 权限
 pub fn is_elevated() -> bool {
     #[cfg(windows)]
@@ -125,6 +144,28 @@ mod windows_impl {
 
     fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
         s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn show_file(path: &std::path::Path) -> Result<(), String> {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+        };
+        use windows::Win32::UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName};
+
+        // Shell 解析程序路径时要求使用 Windows 路径分隔符。
+        let path = wide(path.components().collect::<std::path::PathBuf>());
+        let mut item = std::ptr::null_mut();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                .ok()
+                .map_err(|err| format!("无法初始化资源管理器，{err}"))?;
+            // 传入完整的文件 PIDL 和空选择列表，让资源管理器在父目录中选中该文件。
+            let result = SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut item, 0, None)
+                .and_then(|()| SHOpenFolderAndSelectItems(item, None, 0));
+            CoTaskMemFree(Some(item.cast()));
+            CoUninitialize();
+            result.map_err(|err| format!("资源管理器无法定位程序文件，{err}"))
+        }
     }
 
     pub fn is_elevated() -> bool {
@@ -294,6 +335,36 @@ mod linux_impl {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    pub fn show_file(path: &Path) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let uri = super::file_uri(path.as_os_str().as_bytes());
+        if let Ok(conn) = zbus::blocking::Connection::session()
+            && conn
+                .call_method(
+                    Some("org.freedesktop.FileManager1"),
+                    "/org/freedesktop/FileManager1",
+                    Some("org.freedesktop.FileManager1"),
+                    "ShowItems",
+                    &(vec![uri], ""),
+                )
+                .is_ok()
+        {
+            return Ok(());
+        }
+
+        // 不支持选中文件的桌面只打开父目录，避免把程序本身交给默认处理器。
+        let parent = path.parent().ok_or("无法确定程序所在目录")?;
+        let status = Command::new("xdg-open")
+            .arg(parent)
+            .status()
+            .map_err(|err| format!("无法启动文件管理器，{err}"))?;
+        if !status.success() {
+            return Err("文件管理器无法打开程序所在目录".into());
+        }
+        Ok(())
+    }
+
     fn autostart_file_path() -> Option<PathBuf> {
         let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -433,5 +504,40 @@ mod linux_impl {
         std::env::var("GTK_THEME")
             .map(|v| v.to_ascii_lowercase().contains("dark"))
             .unwrap_or(false)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn file_uri(path: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut uri = String::from("file://");
+    for &byte in path {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            write!(uri, "%{byte:02X}").unwrap();
+        }
+    }
+    uri
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_program_does_not_open_a_file_manager() {
+        let missing = std::env::current_exe().unwrap().join("missing");
+        assert!(open_process_location(&missing).is_err());
+    }
+
+    #[test]
+    fn file_uri_escapes_special_characters_and_non_utf8_bytes() {
+        assert_eq!(
+            file_uri("/程序/a #%.bin".as_bytes()),
+            "file:///%E7%A8%8B%E5%BA%8F/a%20%23%25.bin"
+        );
+        assert_eq!(file_uri(b"/usr/bin/a\xff"), "file:///usr/bin/a%FF");
     }
 }

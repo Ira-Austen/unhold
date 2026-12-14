@@ -347,6 +347,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let c = Arc::clone(&ctrl);
+        app.on_open_process_location(move |pid, batch| c.open_process_location(batch, pid as u32));
+    }
+    {
+        let c = Arc::clone(&ctrl);
         app.on_release_window(move |pid, batch| {
             c.release_entry_by_pid(batch, pid as u32, ReleaseAction::CloseExplorerWindow)
         });

@@ -99,6 +99,7 @@ export component AppWindow inherits Window {
     callback file-edited();
     property <int> pending-batch;
     callback delete-target-path(string, bool);
+    callback open-process-location(int, int);
     callback release-window(int, int);
     callback release-graceful(int, int);
     callback release-handle(int, int);
@@ -351,6 +352,7 @@ export component AppWindow inherits Window {
                     summary-text: root.device-lock-summary;
                     inaccessible-count: root.device-inaccessible-count;
                     is-elevated: root.is-elevated;
+                    open-process-location(pid, batch) => { root.open-process-location(pid, batch); }
                     release-window(pid, batch) => { root.release-window(pid, batch); }
                     release-graceful(pid, batch) => { root.release-graceful(pid, batch); }
                     release-handle(pid, batch) => { root.release-handle(pid, batch); }
@@ -462,6 +464,7 @@ export component AppWindow inherits Window {
                 summary-text: root.file-lock-summary;
                 inaccessible-count: root.file-inaccessible-count;
                 is-elevated: root.is-elevated;
+                open-process-location(pid, batch) => { root.open-process-location(pid, batch); }
                 release-window(pid, batch) => { root.release-window(pid, batch); }
                 release-graceful(pid, batch) => { root.release-graceful(pid, batch); }
                 release-handle(pid, batch) => { root.release-handle(pid, batch); }
@@ -616,7 +619,7 @@ export component AppWindow inherits Window {
             Rectangle { vertical-stretch: 1; }
 
             Text {
-                text: "unhold v0.2.1 · GNU GPLv3";
+                text: "unhold v0.3.0 · GNU GPLv3";
                 color: Theme.text-muted;
                 font-size: 12px;
                 horizontal-alignment: center;

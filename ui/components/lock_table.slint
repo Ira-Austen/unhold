@@ -6,7 +6,10 @@ export component LockTable inherits Rectangle {
     in property <string> summary-text;
     in property <int> inaccessible-count: 0;
     in property <bool> is-elevated: false;
+    private property <LockRow> menu-row;
+    private property <Point> menu-position;
 
+    callback open-process-location(int, int);
     callback release-window(int, int);
     callback release-graceful(int, int);
     callback release-handle(int, int);
@@ -18,6 +21,117 @@ export component LockTable inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
 
+    // 自动刷新会重建进程行，菜单单独保留右键按下时的记录。
+    process-menu := PopupWindow {
+        width: 224px;
+        height: 78px;
+        x: min(root.menu-position.x + 3px, root.width - self.width);
+        y: root.menu-position.y + self.height + 4px > root.height
+            ? root.menu-position.y - self.height - 4px : root.menu-position.y + 4px;
+        close-policy: close-on-click-outside;
+        forward-focus: menu-focus;
+
+        Rectangle {
+            background: Theme.surface;
+            border-radius: 10px;
+            border-color: Theme.border;
+            border-width: 1px;
+            drop-shadow-color: Theme.dark-mode ? #00000066 : #0f172a24;
+            drop-shadow-blur: 14px;
+            drop-shadow-offset-y: 4px;
+
+            VerticalLayout {
+                padding: 5px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 9px;
+                    spacing: 10px;
+                    Text {
+                        text: root.menu-row.name;
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        font-weight: 600;
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "PID " + root.menu-row.pid;
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border; }
+
+                menu-focus := FocusScope {
+                    height: 34px;
+                    property <bool> keyboard-selection;
+                    accessible-role: button;
+                    accessible-enabled: root.menu-row.has-exe-path;
+                    accessible-label: action-label.text;
+                    accessible-action-default => { self.activate(); }
+
+                    function activate() {
+                        if root.menu-row.has-exe-path {
+                            process-menu.close();
+                            root.open-process-location(root.menu-row.pid, root.menu-row.batch);
+                        }
+                    }
+
+                    key-pressed(event) => {
+                        if event.text == Key.DownArrow || event.text == Key.UpArrow {
+                            self.keyboard-selection = true;
+                            return accept;
+                        }
+                        if event.text == Key.Return || event.text == Key.Space {
+                            self.activate();
+                            return accept;
+                        }
+                        return reject;
+                    }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        background: menu-touch.has-hover || (menu-focus.keyboard-selection && root.menu-row.has-exe-path)
+                            ? Theme.accent-soft : transparent;
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            spacing: 9px;
+                            Path {
+                                width: 18px;
+                                height: 18px;
+                                y: 8px;
+                                viewbox-width: 20;
+                                viewbox-height: 20;
+                                stroke: root.menu-row.has-exe-path ? Theme.accent : Theme.text-muted;
+                                stroke-width: 1.5px;
+                                stroke-line-join: round;
+                                commands: "M 2 16 V 4 Q 2 3 3 3 H 8 L 10 5 H 16 Q 17 5 17 6 V 8 M 2 16 L 4 8 H 19 L 17 16 Z";
+                            }
+                            action-label := Text {
+                                text: root.menu-row.has-exe-path ? "打开文件所在位置" : "无法获取程序路径";
+                                color: root.menu-row.has-exe-path ? Theme.text-primary : Theme.text-muted;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    menu-touch := TouchArea {
+                        enabled: root.menu-row.has-exe-path;
+                        mouse-cursor: pointer;
+                        clicked => { menu-focus.activate(); }
+                    }
+                }
+            }
+        }
+    }
+
     VerticalLayout {
         padding: 12px;
         spacing: 8px;
@@ -25,14 +139,30 @@ export component LockTable inherits Rectangle {
         HorizontalLayout {
             spacing: 8px;
 
-            Text {
-                text: root.rows.length == 0 && root.inaccessible-count == 0 ? "扫描结果" : root.summary-text;
-                color: Theme.text-secondary;
-                font-size: 13px;
-                vertical-alignment: center;
-                overflow: elide;
-                min-width: 0px;
+            Rectangle {
                 horizontal-stretch: 1;
+                min-width: 0px;
+                height: max(20px, summary.preferred-height);
+
+                summary := Text {
+                    width: parent.width;
+                    text: root.rows.length == 0 && root.inaccessible-count == 0 ? "扫描结果" : root.summary-text;
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.rows.length > 0 && root.inaccessible-count == 0 : Text {
+                    width: parent.width;
+                    text: "右键查看程序位置";
+                    visible: summary.preferred-width + self.preferred-width + 12px <= parent.width;
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
             }
 
             if inaccessible-count > 0 && !is-elevated : ActionButton {
@@ -58,7 +188,6 @@ export component LockTable inherits Rectangle {
             }
         }
 
-        // 无丑陋经典滚动条的极简滚动列表（仅内容溢出时右侧显示细条指示器）
         if rows.length > 0 : Rectangle {
             vertical-stretch: 1;
             min-height: 120px;
@@ -74,53 +203,85 @@ export component LockTable inherits Rectangle {
 
                 list-col := VerticalLayout {
                     width: flick.content-width;
-                    spacing: 6px;
+                    spacing: 2px;
 
-                    for row in rows : Rectangle {
-                        border-radius: 8px;
-                        background: Theme.surface-alt;
-                        border-width: 1px;
-                        border-color: row.risk-level == 2 ? Theme.danger-fg : Theme.border;
+                    for row[index] in rows : Rectangle {
+                        property <bool> selected: process-menu.is-open
+                            && root.menu-row.pid == row.pid && root.menu-row.batch == row.batch;
+                        border-radius: 7px;
+                        background: selected ? Theme.accent-soft
+                            : row-touch.has-hover ? Theme.surface-alt : transparent;
                         clip: true;
+
+                        if index > 0 && !selected && !row-touch.has-hover : Rectangle {
+                            x: 10px;
+                            y: 0px;
+                            width: parent.width - 20px;
+                            height: 1px;
+                            background: Theme.border;
+                        }
+
+                        if selected : Rectangle {
+                            x: 0px;
+                            width: 3px;
+                            height: 28px;
+                            border-radius: 1.5px;
+                            background: Theme.accent;
+                        }
+
+                        row-touch := TouchArea {
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                    root.menu-row = row;
+                                    root.menu-position = {
+                                        x: self.absolute-position.x + self.mouse-x - root.absolute-position.x,
+                                        y: self.absolute-position.y + self.mouse-y - root.absolute-position.y,
+                                    };
+                                    process-menu.show();
+                                }
+                            }
+                        }
 
                         HorizontalLayout {
                             padding: 9px;
-                            padding-left: 10px + min(row.depth, 3) * 12px;
-                            spacing: 10px;
+                            padding-left: 12px;
+                            spacing: 12px;
+
+                            Rectangle {
+                                width: 50px;
+                                property <color> signal: row.risk-level == 2 ? Theme.danger-fg
+                                    : row.risk-level == 1 ? Theme.caution-fg : Theme.safe-fg;
+                                Rectangle {
+                                    x: 0px;
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 4px;
+                                    background: parent.signal;
+                                }
+                                Text {
+                                    x: 13px;
+                                    text: row.risk-label;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: parent.signal;
+                                    vertical-alignment: center;
+                                }
+                            }
 
                             VerticalLayout {
                                 spacing: 4px;
+                                padding-left: min(row.depth, 3) * 12px;
                                 horizontal-stretch: 1;
                                 min-width: 0px;
 
                                 HorizontalLayout {
-                                    spacing: 6px;
+                                    spacing: 10px;
                                     min-width: 0px;
-
-                                    Rectangle {
-                                        horizontal-stretch: 0;
-                                        height: 20px;
-                                        border-radius: 4px;
-                                        background: row.risk-level == 2 ? Theme.danger-bg
-                                            : row.risk-level == 1 ? Theme.caution-bg : Theme.safe-bg;
-                                        HorizontalLayout {
-                                            padding-left: 6px;
-                                            padding-right: 6px;
-                                            Text {
-                                                text: row.risk-label;
-                                                font-size: 12px;
-                                                font-weight: 700;
-                                                color: row.risk-level == 2 ? Theme.danger-fg
-                                                    : row.risk-level == 1 ? Theme.caution-fg : Theme.safe-fg;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
 
                                     Text {
                                         text: (row.depth > 0 ? "└ " : "") + row.name;
                                         color: Theme.text-primary;
-                                        font-size: 13px;
+                                        font-size: 14px;
                                         font-weight: 700;
                                         vertical-alignment: center;
                                         overflow: elide;
@@ -132,11 +293,11 @@ export component LockTable inherits Rectangle {
                                     Text {
                                         text: "PID " + row.pid + " · " + row.access-label
                                             + (row.write-rate-text != "" ? " · " + row.write-rate-text : "");
-                                        color: row.risk-level == 2 ? Theme.danger-fg : Theme.text-secondary;
+                                        color: row.risk-level == 2 ? Theme.danger-fg : Theme.text-muted;
                                         font-size: 12px;
                                         vertical-alignment: center;
                                         overflow: elide;
-                                        min-width: 0px;
+                                        min-width: row.write-rate-text == "" ? 124px : 190px;
                                         horizontal-stretch: 1;
                                     }
                                 }
@@ -178,8 +339,9 @@ export component LockTable inherits Rectangle {
                                     }
 
                                     if !row.is-critical : ActionButton {
-                                        label: "强杀";
+                                        label: "强制结束";
                                         danger: true;
+                                        subtle: true;
                                         enabled: row.can-release && row.risk-level < 2;
                                         clicked => { root.release-kill-request(row.pid, row.name, row.risk-level, row.batch); }
                                     }
