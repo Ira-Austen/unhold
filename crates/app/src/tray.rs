@@ -6,6 +6,7 @@ type TrayDevices = Arc<Mutex<Vec<(String, String)>>>;
 pub enum TrayCommand {
     ShowMain,
     ShowFileUnlock,
+    #[cfg_attr(not(windows), allow(dead_code))]
     ScanFile(String),
     EjectDevice(String),
     RelaunchAsAdmin,

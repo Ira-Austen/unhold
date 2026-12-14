@@ -74,6 +74,7 @@ pub fn show_file_properties(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum ContextMenuState {
     Disabled,
     EnabledCurrent,

@@ -2481,10 +2481,11 @@ mod tests {
 
     #[test]
     fn multi_path_target_deduplicates_and_formats_display_label() {
+        let dir = PathBuf::from("work");
         let target = LockTarget::from_paths(vec![
-            PathBuf::from(r"E:\work\report.docx"),
-            PathBuf::from(r"E:\work\report.docx"),
-            PathBuf::from(r"E:\work\slides.pptx"),
+            dir.join("report.docx"),
+            dir.join("report.docx"),
+            dir.join("slides.pptx"),
         ]);
         assert!(matches!(target, LockTarget::Multiple(ref ps) if ps.len() == 2));
         assert_eq!(target.display_label(), "report.docx 等 2 个目标");
