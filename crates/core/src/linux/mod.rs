@@ -43,6 +43,14 @@ impl IoActivityProbe for LinuxEngine {
     ) -> Result<IoProbeSample, UnholdError> {
         io_probe::probe_device_write(device, duration_ms)
     }
+
+    fn probe_devices_write(
+        &self,
+        devices: &[RemovableDevice],
+        duration_ms: u64,
+    ) -> Vec<Result<IoProbeSample, UnholdError>> {
+        io_probe::probe_devices_write(devices, duration_ms)
+    }
 }
 
 impl ProcessReleaser for LinuxEngine {

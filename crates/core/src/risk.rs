@@ -206,6 +206,7 @@ mod tests {
             risk,
             write_bytes_per_sec: 0,
             locked_paths: vec![],
+            locked_paths_truncated: false,
             raw_handles: vec![],
         }
     }

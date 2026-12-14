@@ -80,12 +80,13 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
         }
 
         let kind = classify_device_kind(drive_type, desc.bus_type, desc.removable_media);
-        let (label, identity) = query_volume_label(&root_str);
+        let (label, identity, file_system, is_read_only) = query_volume_info(&root_str);
         let (total_bytes, available_bytes) = query_disk_space(&root_str);
         let physical_drive =
             query_device_number(&drive_id).map(|num| block_device_path(kind, num.DeviceNumber));
 
         let display_name = build_display_name(&drive_id, &label, &desc.vendor_product, kind);
+        let model = (!desc.vendor_product.trim().is_empty()).then(|| desc.vendor_product.clone());
 
         devices.push(RemovableDevice {
             id: drive_id,
@@ -93,9 +94,13 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
             display_name,
             mount_points: vec![PathBuf::from(&root_str)],
             block_device: physical_drive,
+            file_system,
+            model,
             kind,
             total_bytes,
             available_bytes,
+            is_read_only: is_read_only
+                || (kind == DeviceKind::OpticalDrive && total_bytes > 0 && available_bytes == 0),
             can_eject_media: kind == DeviceKind::OpticalDrive,
             can_power_off: kind != DeviceKind::OpticalDrive,
         });
@@ -250,27 +255,33 @@ pub(crate) fn query_device_number_by_handle(handle: &OwnedHandle) -> Option<STOR
     (ok.is_ok() && returned as usize == std::mem::size_of::<STORAGE_DEVICE_NUMBER>()).then_some(sdn)
 }
 
-fn query_volume_label(root: &str) -> (String, Option<String>) {
+fn query_volume_info(root: &str) -> (String, Option<String>, Option<String>, bool) {
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
     let mut serial = 0u32;
+    let mut fs_flags = 0u32;
     let root_wide = to_wide_null(root);
     let mut vol_name = [0u16; 261];
+    let mut fs_name = [0u16; 64];
     let ok = unsafe {
         GetVolumeInformationW(
             PCWSTR(root_wide.as_ptr()),
             Some(&mut vol_name),
             Some(&mut serial),
             None,
-            None,
-            None,
+            Some(&mut fs_flags),
+            Some(&mut fs_name),
         )
     };
     if ok.is_ok() {
+        let fs = from_wide_null(&fs_name);
         (
             from_wide_null(&vol_name),
             (serial != 0).then(|| format!("{serial:08x}")),
+            (!fs.trim().is_empty()).then_some(fs),
+            (fs_flags & FILE_READ_ONLY_VOLUME) != 0,
         )
     } else {
-        (String::new(), None)
+        (String::new(), None, None, false)
     }
 }
 
@@ -287,7 +298,11 @@ fn query_disk_space(root: &str) -> (u64, u64) {
             Some(&mut free),
         )
     };
-    if ok.is_ok() { (total, avail) } else { (0, 0) }
+    if ok.is_ok() {
+        (total, avail.min(total))
+    } else {
+        (0, 0)
+    }
 }
 
 /// 建立内核设备路径 `\Device\HarddiskVolumeX` -> DOS 盘符 `E:` 的映射表

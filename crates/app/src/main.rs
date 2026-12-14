@@ -152,8 +152,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    let start_minimized = args.iter().any(|a| a == "--minimized");
-    let is_elevated_relaunch = args.iter().any(|a| a == "--elevated-relaunch");
+    let startup = parse_startup_args(&args);
+    let start_minimized = startup.start_minimized && startup.scan_path.is_none();
+    let is_elevated_relaunch = startup.is_elevated_relaunch;
+    let initial_scan_path = startup
+        .scan_path
+        .as_deref()
+        .map(absolute_scan_path)
+        .transpose()?;
 
     let initial_settings = settings::AppSettings::load();
 
@@ -165,14 +171,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && !is_elevated_relaunch
         && !start_minimized
         && system::supports_admin_relaunch()
-        && system::relaunch_as_admin(false).is_ok()
+        && system::relaunch_as_admin(false, initial_scan_path.as_deref()).is_ok()
     {
         #[cfg(windows)]
         return Ok(());
     }
 
-    // 单实例锁：二次启动直接唤起已有实例；提权重启时等待旧实例退出后无缝接管
-    let _instance_guard = match single_instance::acquire_or_wake(is_elevated_relaunch) {
+    // 单实例锁：二次启动直接唤起已有实例（并透传 --scan 路径）；提权重启时等待旧实例退出后无缝接管
+    let _instance_guard = match single_instance::acquire_or_wake(
+        is_elevated_relaunch,
+        initial_scan_path.as_deref(),
+    ) {
         single_instance::InstanceStatus::AlreadyRunning => return Ok(()),
         single_instance::InstanceStatus::Primary(guard) => guard,
     };
@@ -184,6 +193,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .select();
 
     let app = AppWindow::new()?;
+    app.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     #[cfg(windows)]
     app.set_ui_font_family(SharedString::from("Microsoft YaHei"));
     let initial_theme_mode = initial_settings.effective_theme_mode();
@@ -195,14 +205,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_start_as_admin(initial_settings.start_as_admin);
     app.set_is_elevated(system::is_elevated());
     app.set_can_relaunch_admin(system::supports_admin_relaunch());
+    app.set_supports_file_properties(system::supports_file_properties());
+    app.set_supports_context_menu(system::supports_context_menu());
+    let ctx_state = system::context_menu_state();
+    app.set_context_menu_enabled(ctx_state != system::ContextMenuState::Disabled);
+    app.set_context_menu_stale(ctx_state == system::ContextMenuState::EnabledStale);
     app.set_show_wow64_warning(unhold_core::is_wow64_environment());
 
     let ctrl = AppController::new(app.as_weak(), initial_settings);
 
-    // 绑定窗口原生文件拖放事件与系统深/浅色实时跟随事件
+    // 绑定窗口原生文件拖放事件（支持多文件防抖合并扫描）与系统深/浅色实时跟随事件
     {
         let weak = app.as_weak();
         let ctrl_win = Arc::clone(&ctrl);
+        let drop_batch = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let pending = drop_batch.clone();
+        let ctrl_drop = Arc::clone(&ctrl);
+        app.on_scan_dropped_files(move || {
+            let paths = std::mem::take(&mut *pending.borrow_mut());
+            ctrl_drop.scan_file_paths(paths);
+        });
         app.window().on_winit_window_event(move |_window, event| {
             match event {
                 WindowEvent::HoveredFile(_) => {
@@ -217,14 +239,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 WindowEvent::DroppedFile(path) => {
-                    let path_str = path.display().to_string();
                     if let Some(ui) = weak.upgrade() {
+                        if ui.get_drop_ticks() == 0 {
+                            drop_batch.borrow_mut().clear();
+                            ctrl_win.invalidate_file_scan();
+                            ctrl_win.set_active_tab(1);
+                            ui.set_target_file_path(SharedString::default());
+                            ui.set_file_multi_count(0);
+                        }
+                        drop_batch.borrow_mut().push(path.clone());
+                        ui.set_drop_ticks(3);
                         ui.set_active_tab(1);
                         ui.set_file_dragging_over(false);
-                        ui.set_target_file_path(SharedString::from(&path_str));
                     }
-                    ctrl_win.set_active_tab(1);
-                    ctrl_win.scan_file_path(path_str);
                 }
                 WindowEvent::ThemeChanged(new_theme)
                     if ctrl_win.theme_mode() == ThemeMode::System =>
@@ -267,6 +294,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
                         ui.set_active_tab(1);
+                        let _ = ui.show();
+                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
+                        sync_native_window_theme(&ui, mode, None);
+                    }
+                });
+            }
+            TrayCommand::ScanFile(path) => {
+                ctrl_tray.set_active_tab(1);
+                ctrl_tray.set_window_visible(true);
+                let w = weak.clone();
+                let controller = ctrl_tray.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_active_tab(1);
+                        controller.scan_file_path(path);
                         let _ = ui.show();
                         let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
                         sync_native_window_theme(&ui, mode, None);
@@ -319,6 +361,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let c = Arc::clone(&ctrl);
+        app.on_show_device_details(move |id| c.show_device_details(id.to_string()));
+    }
+    {
+        let c = Arc::clone(&ctrl);
         app.on_inspect_device(move |id| c.inspect_device(id.to_string()));
     }
     {
@@ -327,7 +373,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let c = Arc::clone(&ctrl);
+        app.on_eject_all_devices(move || c.eject_all_devices());
+    }
+    {
+        let c = Arc::clone(&ctrl);
         app.on_wait_and_eject_device(move |id| c.wait_and_eject_device(id.to_string()));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_cancel_device_task(move |id| c.cancel_device_task(id.to_string()));
     }
     {
         let c = Arc::clone(&ctrl);
@@ -338,6 +392,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let edit = Arc::clone(&ctrl);
         app.on_file_edited(move || edit.invalidate_file_scan());
         app.on_scan_file_path(move |p| c.scan_file_path(p.to_string()));
+        let c = Arc::clone(&ctrl);
+        app.on_rescan_files(move || c.rescan_files());
     }
     {
         let c = Arc::clone(&ctrl);
@@ -348,6 +404,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let c = Arc::clone(&ctrl);
         app.on_open_process_location(move |pid, batch| c.open_process_location(batch, pid as u32));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_copy_text(move |text, label| c.copy_text(text.to_string(), label.to_string()));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_copy_process_exe_path(move |pid, batch| c.copy_process_exe_path(batch, pid as u32));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_copy_process_locked_paths(move |pid, batch| {
+            c.copy_process_locked_paths(batch, pid as u32)
+        });
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_open_path_location(move |path| c.open_path_location(path.to_string()));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_show_process_properties(move |pid, batch| {
+            c.show_process_properties(batch, pid as u32)
+        });
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_toggle_lock_row_expand(move |is_dev, pid, batch| {
+            c.toggle_lock_row_expand(is_dev, batch, pid as u32)
+        });
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_copy_eject_diagnosis(move || c.copy_eject_diagnosis());
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_dismiss_eject_diagnosis(move || c.dismiss_eject_diagnosis());
     }
     {
         let c = Arc::clone(&ctrl);
@@ -416,18 +510,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let c = Arc::clone(&ctrl);
         app.on_relaunch_as_admin_clicked(move || c.relaunch_as_admin());
     }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_context_menu_changed(move |enabled| c.set_context_menu(enabled));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_refresh_context_menu_clicked(move || c.set_context_menu(true));
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_copy_diagnostics_clicked(move || c.copy_diagnostics_report());
+    }
 
     // Linux 单实例唤醒 & 提权平滑替换监听线程
     #[cfg(target_os = "linux")]
     {
         let weak = app.as_weak();
+        let weak_scan = app.as_weak();
         let ctrl_wake = Arc::clone(&ctrl);
+        let ctrl_scan = Arc::clone(&ctrl);
         single_instance::start_linux_ipc_listener(
             move || {
                 ctrl_wake.set_window_visible(true);
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
+                        let _ = ui.show();
+                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
+                        sync_native_window_theme(&ui, mode, None);
+                    }
+                });
+            },
+            move |path| {
+                ctrl_scan.set_active_tab(1);
+                ctrl_scan.set_window_visible(true);
+                let w = weak_scan.clone();
+                let controller = ctrl_scan.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_active_tab(1);
+                        controller.scan_file_path(path);
                         let _ = ui.show();
                         let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
                         sync_native_window_theme(&ui, mode, None);
@@ -453,7 +576,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 首次拉取设备并展示主窗口（若桌面无托盘宿主，则忽略 --minimized 直接显示窗口防失联）
     ctrl.refresh_devices();
-    if !start_minimized || !tray_available {
+    if let Some(path) = initial_scan_path {
+        app.set_active_tab(1);
+        ctrl.set_active_tab(1);
+        ctrl.set_window_visible(true);
+        app.show()?;
+        sync_native_window_theme(&app, initial_theme_mode, None);
+        ctrl.scan_file_path(path);
+    } else if !start_minimized || !tray_available {
         ctrl.set_window_visible(true);
         app.show()?;
         sync_native_window_theme(&app, initial_theme_mode, None);
@@ -461,6 +591,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StartupArgs {
+    start_minimized: bool,
+    is_elevated_relaunch: bool,
+    scan_path: Option<String>,
+}
+
+/// 标准化从命令行或资源管理器右键（`"%1"` / `"%V"`）传入的路径，
+/// 兼容盘符根目录 `E:\` 在 Windows 参数拆分时尾部反斜杠转义引号产生 `E:"` 的情况。
+fn normalize_cli_scan_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(format!("{trimmed}\\"));
+    }
+    Some(trimmed.to_string())
+}
+
+// 在提权或转交给已有实例之前按调用方的工作目录解析，不要求目标已经存在。
+fn absolute_scan_path(path: &str) -> std::io::Result<String> {
+    Ok(std::path::absolute(path)?.display().to_string())
+}
+
+fn parse_startup_args(args: &[String]) -> StartupArgs {
+    let mut parsed = StartupArgs::default();
+    let mut idx = 1;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "--minimized" => parsed.start_minimized = true,
+            "--elevated-relaunch" => parsed.is_elevated_relaunch = true,
+            "--scan" => {
+                if let Some(next) = args.get(idx + 1) {
+                    parsed.scan_path = normalize_cli_scan_path(next);
+                    idx += 1;
+                }
+            }
+            other if other.starts_with("--scan=") => {
+                parsed.scan_path = normalize_cli_scan_path(&other["--scan=".len()..]);
+            }
+            other if !other.starts_with('-') && parsed.scan_path.is_none() => {
+                parsed.scan_path = normalize_cli_scan_path(other);
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    parsed
 }
 
 mod single_instance {
@@ -482,13 +665,16 @@ mod single_instance {
     }
 
     #[cfg(windows)]
-    pub fn acquire_or_wake(wait_for_previous: bool) -> InstanceStatus {
+    pub fn acquire_or_wake(wait_for_previous: bool, scan_path: Option<&str>) -> InstanceStatus {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use std::time::Duration;
         use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+        use windows::Win32::System::DataExchange::COPYDATASTRUCT;
         use windows::Win32::System::Threading::CreateMutexW;
-        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APP, WM_COPYDATA,
+        };
         use windows::core::PCWSTR;
 
         fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -523,8 +709,28 @@ mod single_instance {
             if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) }
                 && !hwnd.0.is_null()
             {
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_APP + 10, WPARAM(0), LPARAM(0));
+                if let Some(path) = scan_path {
+                    let bytes = path.as_bytes();
+                    let cds = COPYDATASTRUCT {
+                        dwData: crate::tray::COPYDATA_SCAN_MAGIC,
+                        cbData: bytes.len() as u32,
+                        lpData: bytes.as_ptr() as *mut std::ffi::c_void,
+                    };
+                    unsafe {
+                        let _ = SendMessageTimeoutW(
+                            hwnd,
+                            WM_COPYDATA,
+                            WPARAM(0),
+                            LPARAM((&cds as *const COPYDATASTRUCT) as isize),
+                            SMTO_ABORTIFHUNG,
+                            2000,
+                            None,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_APP + 10, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
             return InstanceStatus::AlreadyRunning;
@@ -552,7 +758,7 @@ mod single_instance {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn acquire_or_wake(replace_previous: bool) -> InstanceStatus {
+    pub fn acquire_or_wake(replace_previous: bool, scan_path: Option<&str>) -> InstanceStatus {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
@@ -575,7 +781,11 @@ mod single_instance {
                 drop(stream);
                 std::thread::sleep(Duration::from_millis(150));
             } else {
-                let _ = stream.write_all(b"SHOW\n");
+                if let Some(target) = scan_path {
+                    let _ = stream.write_all(format!("SCAN {target}\n").as_bytes());
+                } else {
+                    let _ = stream.write_all(b"SHOW\n");
+                }
                 return InstanceStatus::AlreadyRunning;
             }
         }
@@ -584,9 +794,10 @@ mod single_instance {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn start_linux_ipc_listener<F, Q>(on_wake: F, on_quit: Q)
+    pub fn start_linux_ipc_listener<F, S, Q>(on_wake: F, on_scan: S, on_quit: Q)
     where
         F: Fn() + Send + 'static,
+        S: Fn(String) + Send + 'static,
         Q: Fn() + Send + 'static,
     {
         use std::io::Read;
@@ -602,9 +813,17 @@ mod single_instance {
                 for mut stream in listener.incoming().flatten() {
                     let mut buf = String::new();
                     let _ = stream.read_to_string(&mut buf);
-                    if buf.trim() == "QUIT" {
+                    let trimmed = buf.trim();
+                    if trimmed == "QUIT" {
                         on_quit();
                         break;
+                    } else if let Some(rest) = trimmed.strip_prefix("SCAN ") {
+                        let target = rest.trim();
+                        if !target.is_empty() {
+                            on_scan(target.to_string());
+                        } else {
+                            on_wake();
+                        }
                     } else {
                         on_wake();
                     }
@@ -616,7 +835,47 @@ mod single_instance {
     pub struct Guard;
 
     #[cfg(not(any(windows, target_os = "linux")))]
-    pub fn acquire_or_wake(_wait_for_previous: bool) -> InstanceStatus {
+    pub fn acquire_or_wake(_wait_for_previous: bool, _scan_path: Option<&str>) -> InstanceStatus {
         InstanceStatus::Primary(Guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_scan_target_is_resolved_by_sender() {
+        let full = absolute_scan_path("未创建 文件.txt").unwrap();
+        assert_eq!(
+            std::path::Path::new(&full),
+            std::env::current_dir().unwrap().join("未创建 文件.txt")
+        );
+        assert_eq!(absolute_scan_path(&full).unwrap(), full);
+    }
+
+    #[test]
+    fn parses_scan_flag_and_normalizes_explorer_drive_root_quote() {
+        let args = vec![
+            "unhold.exe".into(),
+            "--scan".into(),
+            "E:\"".into(),
+            "--minimized".into(),
+        ];
+        let parsed = parse_startup_args(&args);
+        assert!(parsed.start_minimized);
+        assert_eq!(parsed.scan_path.as_deref(), Some(r"E:\"));
+
+        let args2 = vec!["unhold.exe".into(), r"--scan=C:\My Docs\a.docx".into()];
+        assert_eq!(
+            parse_startup_args(&args2).scan_path.as_deref(),
+            Some(r"C:\My Docs\a.docx")
+        );
+
+        let args3 = vec!["unhold.exe".into(), r"D:\temp\lock.bin".into()];
+        assert_eq!(
+            parse_startup_args(&args3).scan_path.as_deref(),
+            Some(r"D:\temp\lock.bin")
+        );
     }
 }

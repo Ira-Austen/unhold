@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use unhold_core::model::{
-    LockTarget, ReleaseAction, RiskLevel, ScanResult, UnholdError, format_bytes, format_rate,
+    LockTarget, ReleaseAction, RiskLevel, ScanResult, UnholdError, format_rate,
 };
 use unhold_core::risk::build_process_tree;
 use unhold_core::traits::{DeviceProvider, IoActivityProbe};
@@ -41,8 +41,9 @@ enum Commands {
 
     /// 扫描文件、文件夹或整盘占用进程，附带父进程树与读写风险评级
     Scan {
-        /// 文件路径、文件夹路径或盘符（如 E: / /media/user/USB）
-        target: String,
+        /// 文件路径、文件夹路径或盘符（如 E: / /media/user/USB），支持多个路径合并扫描
+        #[arg(required = true)]
+        target: Vec<String>,
         /// 权限不足时通过 UAC / pkexec 发起管理员深度扫描
         #[arg(long)]
         elevate: bool,
@@ -230,20 +231,18 @@ fn run(cli: Cli) -> Result<String, UnholdError> {
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                let space = if d.total_bytes > 0 {
-                    format!(
-                        "{} / {}",
-                        format_bytes(d.used_bytes()),
-                        format_bytes(d.total_bytes)
-                    )
-                } else {
-                    "未知容量".into()
-                };
+                let space = d.space_summary_zh();
+                let fs = d
+                    .file_system
+                    .as_deref()
+                    .map(|f| format!(" | {f}"))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "[{}] {} | {} | 挂载: {} | 容量: {}",
+                    "[{}] {} | {}{} | 挂载: {} | 容量: {}",
                     d.id,
                     d.display_name,
                     d.kind.label_zh(),
+                    fs,
                     if mounts.is_empty() {
                         "未挂载"
                     } else {
@@ -261,6 +260,11 @@ fn run(cli: Cli) -> Result<String, UnholdError> {
             path_only,
             device,
         } => {
+            if device && target.len() > 1 {
+                return Err(UnholdError::Unsupported(
+                    "--device 模式仅支持指定单个设备目标".into(),
+                ));
+            }
             let result = if elevate {
                 let mut args = vec!["scan".to_string()];
                 if path_only {
@@ -269,19 +273,24 @@ fn run(cli: Cli) -> Result<String, UnholdError> {
                 if device {
                     args.push("--device".into());
                 }
-                args.push(target);
+                args.extend(target);
                 let raw = elevate::run_elevated_cli(&args)?;
                 serde_json::from_str::<ScanResult>(&raw)
                     .map_err(|e| UnholdError::System(format!("解析提权扫描结果失败，{e}")))?
             } else {
-                let target = if path_only {
-                    LockTarget::from_path(target)
-                } else if device {
-                    LockTarget::Device(resolve_device(&engine, &target)?)
+                let lock_target = if target.len() > 1 {
+                    LockTarget::from_paths(target.into_iter().map(PathBuf::from).collect())
                 } else {
-                    unhold_core::resolve_target(&engine, &target)?
+                    let only = target.into_iter().next().unwrap_or_default();
+                    if path_only {
+                        LockTarget::from_path(only)
+                    } else if device {
+                        LockTarget::Device(resolve_device(&engine, &only)?)
+                    } else {
+                        unhold_core::resolve_target(&engine, &only)?
+                    }
                 };
-                unhold_core::scan_with_activity(&engine, &target, 500)?
+                unhold_core::scan_with_activity(&engine, &lock_target, 500)?
             };
             if json {
                 to_json(&result)
@@ -482,6 +491,10 @@ mod tests {
         assert!(Cli::try_parse_from(["unhold", "scan", "--path-only", "--device", "x"]).is_err());
         assert!(
             Cli::try_parse_from(["unhold", "scan", "--path-only", "x", "--elevate", "--json"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["unhold", "scan", "--path-only", "a.txt", "b.txt", "--json"])
                 .is_ok()
         );
     }

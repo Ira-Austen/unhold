@@ -12,8 +12,8 @@ pub mod windows;
 pub mod linux;
 
 use model::{
-    AccessMode, DeleteOutcome, EjectOutcome, LockEntry, LockTarget, ReleaseAction, RemovableDevice,
-    RiskLevel, ScanResult, UnholdError,
+    AccessMode, DeleteOutcome, EjectOutcome, IoProbeSample, LockEntry, LockTarget, ReleaseAction,
+    RemovableDevice, RiskLevel, ScanResult, ScannerDiagnostics, UnholdError,
 };
 use std::path::Path;
 use std::thread;
@@ -71,6 +71,10 @@ pub fn scan_with_activity<E: LockScanner + IoActivityProbe>(
     });
     let mut scan = scan?;
     scan.scan_duration_ms = start.elapsed().as_millis() as u64;
+    Ok(merge_activity(scan, probe))
+}
+
+fn merge_activity(mut scan: ScanResult, probe: Result<IoProbeSample, UnholdError>) -> ScanResult {
     match probe {
         Ok(sample) => {
             let possible_write = scan
@@ -111,7 +115,7 @@ pub fn scan_with_activity<E: LockScanner + IoActivityProbe>(
             e.risk = e.risk.max(RiskLevel::Caution);
         }
     }
-    Ok(scan)
+    scan
 }
 
 pub fn require_idle(scan: ScanResult) -> Result<ScanResult, UnholdError> {
@@ -149,11 +153,54 @@ pub fn confirm_device<E: DeviceProvider>(
     }
 }
 
-fn checked_eject<E: VolumeEjector + DeviceProvider>(
+// Windows 列表按卷展示，弹出却作用于整块物理盘。多卷共享采样窗口，逐卷保留占用证据。
+fn confirm_eject_group<E: DeviceProvider + LockScanner + IoActivityProbe>(
+    engine: &E,
+    device: &RemovableDevice,
+    probe_ms: u64,
+) -> Result<(), UnholdError> {
+    let group = || -> Result<Vec<RemovableDevice>, UnholdError> {
+        Ok(engine
+            .list_removable_devices()?
+            .into_iter()
+            .filter(|d| d.operation_key() == device.operation_key())
+            .collect())
+    };
+    let volumes = group()?;
+    if !volumes.iter().any(|d| device.same_medium(d)) {
+        return Err(UnholdError::NotFound(format!(
+            "{} 已离线或介质发生变化，请刷新",
+            device.id
+        )));
+    }
+    if volumes.len() == 1 {
+        return Ok(());
+    }
+    let samples = engine.probe_devices_write(&volumes, probe_ms);
+    if samples.len() != volumes.len() {
+        return Err(UnholdError::System("分区采样结果不完整，已停止弹出".into()));
+    }
+    for (volume, sample) in volumes.iter().zip(samples) {
+        let scan = engine.scan(&LockTarget::Device(volume.clone()))?;
+        require_idle(merge_activity(scan, sample))?;
+    }
+    let current = group()?;
+    if current.len() != volumes.len()
+        || volumes
+            .iter()
+            .any(|v| !current.iter().any(|d| v.same_medium(d)))
+    {
+        return Err(UnholdError::NotFound(
+            "同一磁盘的分区已变化，请刷新后重试".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn checked_eject<E: VolumeEjector>(
     engine: &E,
     device: &RemovableDevice,
 ) -> Result<EjectOutcome, UnholdError> {
-    confirm_device(engine, device)?;
     let outcome = engine.flush_and_eject(device)?;
     if outcome.device_id != device.id
         || !outcome.flushed
@@ -187,7 +234,7 @@ fn busy_with_scan(mut message: String, scan: ScanResult) -> UnholdError {
     }
 }
 
-/// 先尝试由系统锁卷，遇到占用才扫描。释放后必须重新扫描和采样。
+/// 多卷设备先检查整盘写入。遇到占用时按目标卷释放并复查。
 pub fn safe_eject_device<E>(
     engine: &E,
     device: &RemovableDevice,
@@ -196,17 +243,18 @@ pub fn safe_eject_device<E>(
 where
     E: LockScanner + IoActivityProbe + ProcessReleaser + VolumeEjector + DeviceProvider,
 {
+    let probe_ms = opts.probe_duration_ms();
+    confirm_eject_group(engine, device, probe_ms)?;
     let busy_reason = match checked_eject(engine, device) {
         Ok(outcome) => return Ok(outcome),
         Err(UnholdError::Busy { message, .. }) => message,
         Err(other) => return Err(other),
     };
 
-    let probe_ms = opts.probe_duration_ms();
     let target = LockTarget::Device(device.clone());
 
     let scan = require_idle(scan_with_activity(engine, &target, probe_ms)?)?;
-    confirm_device(engine, device)?;
+    confirm_eject_group(engine, device, probe_ms)?;
 
     if !opts.release_safe && !opts.force {
         return Err(busy_with_scan(busy_reason, scan));
@@ -221,7 +269,7 @@ where
         let fresh;
         let entry = if attempted {
             fresh = require_idle(scan_with_activity(engine, &target, probe_ms)?)?;
-            confirm_device(engine, device)?;
+            confirm_eject_group(engine, device, probe_ms)?;
             let Some(current) = fresh.entries.iter().find(|e| e.same_holder(entry)) else {
                 continue;
             };
@@ -245,6 +293,7 @@ where
     let scan = require_idle(scan_with_activity(engine, &target, 250)?)?;
 
     // 复查通过后再次刷盘并尝试卸载。
+    confirm_eject_group(engine, device, probe_ms)?;
     match checked_eject(engine, device) {
         Ok(outcome) => Ok(outcome),
         Err(UnholdError::Busy { message, .. }) => Err(busy_with_scan(message, scan)),
@@ -498,6 +547,18 @@ pub fn is_wow64_environment() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// 获取核心扫描器的运行期内存诊断快照（默认不落盘）
+pub fn scanner_diagnostics() -> ScannerDiagnostics {
+    #[cfg(windows)]
+    {
+        windows::scanner::diagnostics()
+    }
+    #[cfg(not(windows))]
+    {
+        ScannerDiagnostics::default()
     }
 }
 

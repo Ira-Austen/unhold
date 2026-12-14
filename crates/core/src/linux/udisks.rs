@@ -57,12 +57,15 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
         bus: String,
         removable: bool,
         optical: bool,
+        media_available: bool,
         ejectable: bool,
         can_power_off: bool,
         size: u64,
+        block_size: u64,
         block_name: Option<String>,
         mount_points: Vec<PathBuf>,
         labels: Vec<String>,
+        fs_types: Vec<String>,
     }
 
     let mut drives: HashMap<String, RawDrive> = HashMap::new();
@@ -89,12 +92,15 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
                 bus,
                 removable,
                 optical,
+                media_available: get_bool(props, "MediaAvailable"),
                 ejectable: get_bool(props, "Ejectable"),
                 can_power_off: get_bool(props, "CanPowerOff"),
                 size: get_u64(props, "Size"),
+                block_size: 0,
                 block_name: None,
                 mount_points: Vec::new(),
                 labels: Vec::new(),
+                fs_types: Vec::new(),
             },
         );
     }
@@ -112,9 +118,17 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
         };
 
         let dev_node = get_byte_path(block_props, "Device");
+        let blk_size = get_u64(block_props, "Size");
+        if blk_size > drive.block_size {
+            drive.block_size = blk_size;
+        }
         let label = get_string(block_props, "IdLabel");
         if !label.is_empty() && !drive.labels.contains(&label) {
             drive.labels.push(label);
+        }
+        let fs_type = get_string(block_props, "IdType");
+        if !fs_type.is_empty() && !drive.fs_types.contains(&fs_type) {
+            drive.fs_types.push(fs_type);
         }
 
         // 取整盘块设备名（如 "/dev/sdb" -> "sdb"），用于 /sys/block/<dev>/stat 写流量检测
@@ -139,6 +153,7 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
     let mut out = Vec::with_capacity(drives.len());
     for mut d in drives.into_values() {
         d.labels.sort();
+        d.fs_types.sort();
         d.mount_points.sort();
         let kind = if d.optical {
             DeviceKind::OpticalDrive
@@ -152,12 +167,22 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
             DeviceKind::Unknown
         };
 
-        let (total_bytes, available_bytes) = compute_mount_space(&d.mount_points, d.size);
+        let fallback_size = if d.optical && !d.media_available {
+            0
+        } else if d.size > 0 {
+            d.size
+        } else {
+            d.block_size
+        };
+        let (total_bytes, available_bytes, is_read_only) =
+            compute_mount_space(&d.mount_points, fallback_size);
         let hardware_name = [d.vendor.trim(), d.model.trim()]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
+        let file_system = (!d.fs_types.is_empty()).then(|| d.fs_types.join(", "));
+        let model = (!hardware_name.is_empty()).then_some(hardware_name.clone());
         let display_name = match (d.labels.first(), hardware_name.is_empty()) {
             (Some(label), false) => format!("{label} · {hardware_name}"),
             (Some(label), true) => label.clone(),
@@ -175,9 +200,12 @@ pub fn list_removable_devices() -> Result<Vec<RemovableDevice>, UnholdError> {
             display_name,
             mount_points: d.mount_points,
             block_device: d.block_name,
+            file_system,
+            model,
             kind,
             total_bytes,
             available_bytes,
+            is_read_only: is_read_only || (d.optical && total_bytes > 0 && available_bytes == 0),
             can_eject_media: d.optical && d.ejectable,
             can_power_off: !d.optical && d.can_power_off,
         });
@@ -346,24 +374,38 @@ pub(crate) fn drive_power_off(drive_obj_path: &str) -> Result<(), UnholdError> {
     Ok(())
 }
 
-fn compute_mount_space(mounts: &[PathBuf], fallback_size: u64) -> (u64, u64) {
+fn compute_mount_space(mounts: &[PathBuf], fallback_size: u64) -> (u64, u64, bool) {
     let mut total = 0u64;
     let mut avail = 0u64;
+    let mut mounted_count = 0usize;
+    let mut rdonly_count = 0usize;
     for mp in mounts {
         if let Ok(cstr) = CString::new(mp.to_string_lossy().as_bytes()) {
             let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
             let rc = unsafe { libc::statvfs(cstr.as_ptr(), &mut stat) };
             if rc == 0 {
-                let frsize = stat.f_frsize as u64;
-                total = total.saturating_add((stat.f_blocks as u64).saturating_mul(frsize));
-                avail = avail.saturating_add((stat.f_bavail as u64).saturating_mul(frsize));
+                // 部分 iso9660/udf 挂载点 f_frsize 为 0，需回退到 f_bsize
+                let unit = if stat.f_frsize > 0 {
+                    stat.f_frsize as u64
+                } else {
+                    stat.f_bsize as u64
+                };
+                let mp_total = (stat.f_blocks as u64).saturating_mul(unit);
+                let mp_avail = (stat.f_bavail as u64).saturating_mul(unit).min(mp_total);
+                total = total.saturating_add(mp_total);
+                avail = avail.saturating_add(mp_avail);
+                mounted_count += 1;
+                if (stat.f_flag & (libc::ST_RDONLY as libc::c_ulong)) != 0 {
+                    rdonly_count += 1;
+                }
             }
         }
     }
+    let all_read_only = mounted_count > 0 && rdonly_count == mounted_count;
     if total == 0 {
-        (fallback_size, 0)
+        (fallback_size, 0, all_read_only)
     } else {
-        (total, avail)
+        (total, avail.min(total), all_read_only)
     }
 }
 

@@ -6,10 +6,14 @@ type TrayDevices = Arc<Mutex<Vec<(String, String)>>>;
 pub enum TrayCommand {
     ShowMain,
     ShowFileUnlock,
+    ScanFile(String),
     EjectDevice(String),
     RelaunchAsAdmin,
     Quit,
 }
+
+#[cfg(windows)]
+pub const COPYDATA_SCAN_MAGIC: usize = 0x554E_4844; // "UNHD"
 
 #[derive(Clone)]
 pub struct TrayHandle {
@@ -110,17 +114,19 @@ mod windows_impl {
     use std::sync::OnceLock;
     use std::thread;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
         NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_GRAYED,
-        MF_SEPARATOR, MF_STRING, MSG, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-        WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW,
+        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, RegisterClassW, SetForegroundWindow,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_APP, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_RBUTTONUP, WNDCLASSW,
     };
     use windows::core::PCWSTR;
 
@@ -154,6 +160,34 @@ mod windows_impl {
             WM_WAKE_EXISTING => {
                 if let Some(st) = STATE.get() {
                     (st.callback)(TrayCommand::ShowMain);
+                }
+                return LRESULT(0);
+            }
+            WM_COPYDATA => {
+                let cds = lparam.0 as *const COPYDATASTRUCT;
+                if !cds.is_null() {
+                    let data = unsafe { &*cds };
+                    if data.dwData == COPYDATA_SCAN_MAGIC
+                        && !data.lpData.is_null()
+                        && data.cbData > 0
+                        && data.cbData <= 32 * 1024
+                    {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                data.lpData.cast::<u8>(),
+                                data.cbData as usize,
+                            )
+                        };
+                        if let Ok(path) = std::str::from_utf8(slice) {
+                            let path = path.trim();
+                            if !path.is_empty()
+                                && let Some(st) = STATE.get()
+                            {
+                                (st.callback)(TrayCommand::ScanFile(path.to_string()));
+                            }
+                        }
+                        return LRESULT(1);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -342,6 +376,10 @@ mod windows_impl {
                 ) else {
                     return;
                 };
+
+                // 允许普通权限资源管理器在主实例提权运行时通过单实例唤醒并传递扫描路径
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_WAKE_EXISTING, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
 
                 let icon = LoadIconW(
                     Some(hinstance.into()),

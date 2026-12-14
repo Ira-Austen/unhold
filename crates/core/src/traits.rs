@@ -19,6 +19,18 @@ pub trait IoActivityProbe: Send + Sync {
         device: &RemovableDevice,
         duration_ms: u64,
     ) -> Result<IoProbeSample, UnholdError>;
+
+    /// 批量采样多个设备的写入速率与在途 I/O（共享同一采样窗口，避免串行等待）
+    fn probe_devices_write(
+        &self,
+        devices: &[RemovableDevice],
+        duration_ms: u64,
+    ) -> Vec<Result<IoProbeSample, UnholdError>> {
+        devices
+            .iter()
+            .map(|d| self.probe_device_write(d, duration_ms))
+            .collect()
+    }
 }
 
 pub trait ProcessReleaser: Send + Sync {

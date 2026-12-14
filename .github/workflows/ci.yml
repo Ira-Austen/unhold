@@ -115,7 +115,7 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build Linux portable tarball (${{ matrix.arch_label }}, glibc 2.28)
-        run: bash packaging/linux/build-portable.sh 0.3.0 --target ${{ matrix.target }} --glibc 2.28 --arch-label ${{ matrix.arch_label }}
+        run: bash packaging/linux/build-portable.sh --target ${{ matrix.target }} --glibc 2.28 --arch-label ${{ matrix.arch_label }}
 
       - name: Verify ELF architecture & GLIBC symbol ceiling (<= 2.28)
         run: |
@@ -164,7 +164,7 @@ jobs:
         run: |
           export CC_loongarch64_unknown_linux_gnu=loongarch64-linux-gnu-gcc
           export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER=loongarch64-linux-gnu-gcc
-          bash packaging/linux/build-portable.sh 0.3.0 --target loongarch64-unknown-linux-gnu --arch-label loongarch64
+          bash packaging/linux/build-portable.sh --target loongarch64-unknown-linux-gnu --arch-label loongarch64
 
       - name: Verify LoongArch64 ELF & dynamic libraries
         run: |

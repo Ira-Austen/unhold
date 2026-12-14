@@ -10,6 +10,7 @@ use unhold_core::{SafeEjectOptions, safe_eject_device};
 
 #[derive(Default)]
 struct MockEngine {
+    sibling_write_bps: Option<u64>,
     fail_release: bool,
     fail_probe: Option<usize>,
     fail_scan: Option<usize>,
@@ -36,9 +37,12 @@ impl MockEngine {
             display_name: "TEST USB (E:)".into(),
             mount_points: vec![PathBuf::from(r"E:\")],
             block_device: Some(r"\\.\PhysicalDrive9".into()),
+            file_system: Some("exFAT".into()),
+            model: Some("TEST USB".into()),
             kind: DeviceKind::UsbFlash,
             total_bytes: 16 * 1024 * 1024 * 1024,
             available_bytes: 8 * 1024 * 1024 * 1024,
+            is_read_only: false,
             can_eject_media: false,
             can_power_off: true,
         }
@@ -50,6 +54,13 @@ impl unhold_core::traits::DeviceProvider for MockEngine {
         let mut device = Self::sample_device();
         if self.swap_after_scan && self.scans.load(Ordering::SeqCst) > 0 {
             device.identity = Some("replacement".into());
+        }
+        if self.sibling_write_bps.is_some() {
+            let mut sibling = device.clone();
+            sibling.id = "F:".into();
+            sibling.display_name = "TEST USB (F:)".into();
+            sibling.mount_points = vec![PathBuf::from(r"F:\")];
+            return Ok(vec![device, sibling]);
         }
         Ok(vec![device])
     }
@@ -82,7 +93,7 @@ impl LockScanner for MockEngine {
 impl IoActivityProbe for MockEngine {
     fn probe_device_write(
         &self,
-        _device: &RemovableDevice,
+        device: &RemovableDevice,
         duration_ms: u64,
     ) -> Result<IoProbeSample, UnholdError> {
         let i = self.probes.fetch_add(1, Ordering::SeqCst);
@@ -90,7 +101,11 @@ impl IoActivityProbe for MockEngine {
             return Err(UnholdError::System("模拟采样失败".into()));
         }
         Ok(IoProbeSample {
-            write_bytes_per_sec: self.active_write_bps,
+            write_bytes_per_sec: if device.id == "F:" {
+                self.sibling_write_bps.unwrap_or_default()
+            } else {
+                self.active_write_bps
+            },
             in_flight_io: if i == 0 {
                 self.in_flight_io
             } else {
@@ -133,6 +148,56 @@ impl VolumeEjector for MockEngine {
             powered_off: !self.incomplete_eject,
             message: "ejected".into(),
         })
+    }
+}
+
+#[test]
+fn multi_scan_rejects_partial_or_empty_targets() {
+    let engine = unhold_core::PlatformEngine::new();
+    let present = std::env::current_exe().unwrap();
+    let missing = present.with_file_name(format!("unhold-missing-{}.txt", std::process::id()));
+    for paths in [vec![], vec![present, missing]] {
+        let target = LockTarget::from_paths(paths);
+        assert!(matches!(
+            engine.scan(&target),
+            Err(UnholdError::NotFound(_))
+        ));
+    }
+}
+
+#[test]
+fn sibling_write_or_incomplete_probe_stops_whole_disk_before_eject() {
+    for (bps, fail_probe) in [(4096, None), (0, Some(1))] {
+        let engine = MockEngine {
+            sibling_write_bps: Some(bps),
+            fail_probe,
+            ..Default::default()
+        };
+        let err = auto_eject(&engine).unwrap_err();
+        assert_eq!(err.exit_code(), if bps > 0 { 3 } else { 2 });
+        assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 0);
+        assert!(engine.released_actions.lock().unwrap().is_empty());
+    }
+    let idle = MockEngine {
+        sibling_write_bps: Some(0),
+        ..Default::default()
+    };
+    auto_eject(&idle).unwrap();
+    assert_eq!(idle.eject_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn multiple_volumes_recheck_the_primary_and_stop_on_media_change() {
+    for (active_write_bps, swap_after_scan, exit_code) in [(128, false, 3), (0, true, 5)] {
+        let engine = MockEngine {
+            sibling_write_bps: Some(0),
+            active_write_bps,
+            swap_after_scan,
+            ..Default::default()
+        };
+        assert_eq!(auto_eject(&engine).unwrap_err().exit_code(), exit_code);
+        assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 0);
+        assert!(engine.released_actions.lock().unwrap().is_empty());
     }
 }
 
@@ -188,6 +253,7 @@ fn safe_eject_blocks_active_write_even_with_force() {
             risk: RiskLevel::ActiveWrite,
             write_bytes_per_sec: 12_500_000,
             locked_paths: vec![PathBuf::from(r"E:\big.iso")],
+            locked_paths_truncated: false,
             raw_handles: vec![],
         }],
         released_actions: Mutex::new(Vec::new()),
@@ -232,6 +298,7 @@ fn safe_eject_closes_explorer_window_without_killing_explorer() {
             risk: RiskLevel::Caution,
             write_bytes_per_sec: 0,
             locked_paths: vec![PathBuf::from(r"E:\")],
+            locked_paths_truncated: false,
             raw_handles: vec![],
         }],
         released_actions: Mutex::new(Vec::new()),
@@ -277,6 +344,7 @@ fn safe_eject_auto_releases_safe_and_idle_caution_without_force_kill() {
                 risk: RiskLevel::Safe,
                 write_bytes_per_sec: 0,
                 locked_paths: vec![PathBuf::from(r"E:\doc.pdf")],
+                locked_paths_truncated: false,
                 raw_handles: vec![0x10],
             },
             LockEntry {
@@ -292,6 +360,7 @@ fn safe_eject_auto_releases_safe_and_idle_caution_without_force_kill() {
                 risk: RiskLevel::Caution,
                 write_bytes_per_sec: 0,
                 locked_paths: vec![PathBuf::from(r"E:\notes.txt")],
+                locked_paths_truncated: false,
                 raw_handles: vec![],
             },
         ],
@@ -341,6 +410,7 @@ fn safe_eject_does_not_false_block_on_zero_bps_read_inflight() {
             risk: RiskLevel::Safe,
             write_bytes_per_sec: 4096, // 模拟进程写系统盘缓存的噪音
             locked_paths: vec![PathBuf::from("/media/user/USB")],
+            locked_paths_truncated: false,
             raw_handles: vec![],
         }],
         released_actions: Mutex::new(Vec::new()),
@@ -381,6 +451,7 @@ fn mock_busy(mode: AccessMode) -> MockEngine {
             risk: unhold_core::risk::assess_entry_risk(mode, 0, 0, 0, false),
             write_bytes_per_sec: 0,
             locked_paths: vec![PathBuf::from(r"E:\doc")],
+            locked_paths_truncated: false,
             raw_handles: vec![1],
         }],
         ..Default::default()

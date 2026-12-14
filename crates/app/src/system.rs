@@ -21,6 +21,92 @@ pub fn open_process_location(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// 打开占用目标所在位置：文件则在父目录中定位选中，目录则直接打开该目录。
+pub fn open_path_location(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.exists() {
+        return Err("目标路径已不存在或无法访问".into());
+    }
+    if path.is_file() {
+        #[cfg(windows)]
+        {
+            return windows_impl::show_file(path);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return linux_impl::show_file(path);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            return Err("当前平台不支持打开文件位置".into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::open_directory(path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::open_directory(path)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Err("当前平台不支持打开目录".into())
+    }
+}
+
+pub fn supports_file_properties() -> bool {
+    cfg!(windows)
+}
+
+/// 打开系统文件属性对话框（目前仅 Windows 支持）
+pub fn show_file_properties(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.exists() {
+        return Err("目标文件已移除或无法访问".into());
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::show_properties(path)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前平台暂不支持打开系统文件属性".into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuState {
+    Disabled,
+    EnabledCurrent,
+    EnabledStale,
+}
+
+pub fn supports_context_menu() -> bool {
+    cfg!(windows)
+}
+
+pub fn context_menu_state() -> ContextMenuState {
+    #[cfg(windows)]
+    {
+        windows_impl::context_menu_state()
+    }
+    #[cfg(not(windows))]
+    {
+        ContextMenuState::Disabled
+    }
+}
+
+pub fn set_context_menu(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_impl::set_context_menu(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("当前平台暂不支持资源管理器右键菜单集成".into())
+    }
+}
+
 /// 检测当前进程是否已具备管理员 / root 权限
 pub fn is_elevated() -> bool {
     #[cfg(windows)]
@@ -73,18 +159,18 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 /// 请求以管理员权限重新启动主程序
 /// - Windows: 弹出 UAC 确认框；用户点击“是”返回 Ok(())，取消返回 Err
 /// - Linux (UOS / 银河麒麟等): 通过 `pkexec env DISPLAY=... XAUTHORITY=...` 弹出系统密码框输入开机密码提权
-pub fn relaunch_as_admin(minimized: bool) -> Result<(), String> {
+pub fn relaunch_as_admin(minimized: bool, scan_path: Option<&str>) -> Result<(), String> {
     #[cfg(windows)]
     {
-        windows_impl::relaunch_as_admin(minimized)
+        windows_impl::relaunch_as_admin(minimized, scan_path)
     }
     #[cfg(target_os = "linux")]
     {
-        linux_impl::relaunch_as_admin(minimized)
+        linux_impl::relaunch_as_admin(minimized, scan_path)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = minimized;
+        let _ = (minimized, scan_path);
         Err("当前平台暂不支持管理员模式重启".into())
     }
 }
@@ -121,6 +207,46 @@ pub fn is_system_dark_mode() -> bool {
     }
 }
 
+/// 当前进程瞬时资源占用快照（仅在用户主动导出诊断报告时按需读取）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessDiagnostics {
+    pub rss_bytes: Option<u64>,
+    pub handle_count: Option<u32>,
+    pub thread_count: Option<u32>,
+}
+
+pub fn process_diagnostics() -> ProcessDiagnostics {
+    #[cfg(windows)]
+    {
+        windows_impl::process_diagnostics()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::process_diagnostics()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        ProcessDiagnostics::default()
+    }
+}
+
+/// 将纯文本写入系统剪贴板（零额外第三方原生依赖）
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_impl::copy_to_clipboard(text)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::copy_to_clipboard(text)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = text;
+        Err("当前平台暂不支持写入剪贴板".into())
+    }
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use std::ffi::{OsStr, c_void};
@@ -132,18 +258,186 @@ mod windows_impl {
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
         REG_OPEN_CREATE_OPTIONS, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::Shell::{
+        SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
     use windows::core::PCWSTR;
 
     const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE_NAME: &str = "unhold";
+    const CONTEXT_MENU_LABEL: &str = "使用 unhold 查看占用";
+    const CONTEXT_MENU_TARGETS: [(&str, &str); 3] = [
+        (r"Software\Classes\*\shell\unhold", "%1"),
+        (r"Software\Classes\Directory\shell\unhold", "%1"),
+        (r"Software\Classes\Directory\Background\shell\unhold", "%V"),
+    ];
 
     fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
         s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn open_directory(path: &std::path::Path) -> Result<(), String> {
+        let verb = wide("open");
+        let target = wide(path.components().collect::<std::path::PathBuf>());
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (ret.0 as isize) > 32 {
+            Ok(())
+        } else {
+            Err("无法打开资源管理器目录".into())
+        }
+    }
+
+    pub fn show_properties(path: &std::path::Path) -> Result<(), String> {
+        let verb = wide("properties");
+        let target = wide(path.components().collect::<std::path::PathBuf>());
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(target.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { ShellExecuteExW(&mut info) }.map_err(|err| format!("无法打开文件属性，{err}"))
+    }
+
+    fn expected_context_command(exe: &std::path::Path, placeholder: &str) -> String {
+        format!("\"{}\" --scan \"{placeholder}\"", exe.display())
+    }
+
+    fn read_reg_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+        let subkey_w = wide(subkey);
+        let value_w = value_name.map(wide);
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                None,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let name_ptr = value_w
+                .as_ref()
+                .map(|w| PCWSTR(w.as_ptr()))
+                .unwrap_or(PCWSTR::null());
+            let mut size = 0u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            let status =
+                RegQueryValueExW(hkey, name_ptr, None, Some(&mut ty), None, Some(&mut size));
+            if status != ERROR_SUCCESS || ty != REG_SZ || size < 2 {
+                let _ = RegCloseKey(hkey);
+                return None;
+            }
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            let status = RegQueryValueExW(
+                hkey,
+                name_ptr,
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(hkey);
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        }
+    }
+
+    fn write_reg_sz(subkey: &str, value_name: Option<&str>, content: &str) -> Result<(), String> {
+        let subkey_w = wide(subkey);
+        let value_w = value_name.map(wide);
+        let data_w = wide(content);
+        let mut hkey = HKEY::default();
+        unsafe {
+            let open_err = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPEN_CREATE_OPTIONS(0),
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if open_err != ERROR_SUCCESS {
+                return Err(format!("打开注册表键失败 (错误码 {})", open_err.0));
+            }
+            let name_ptr = value_w
+                .as_ref()
+                .map(|w| PCWSTR(w.as_ptr()))
+                .unwrap_or(PCWSTR::null());
+            let bytes = std::slice::from_raw_parts(
+                data_w.as_ptr().cast::<u8>(),
+                data_w.len() * std::mem::size_of::<u16>(),
+            );
+            let err = RegSetValueExW(hkey, name_ptr, None, REG_SZ, Some(bytes));
+            let _ = RegCloseKey(hkey);
+            if err == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("写入注册表失败 (错误码 {})", err.0))
+            }
+        }
+    }
+
+    pub fn context_menu_state() -> super::ContextMenuState {
+        let cmd_key = format!(r"{}\command", CONTEXT_MENU_TARGETS[0].0);
+        let Some(existing) = read_reg_sz(&cmd_key, None) else {
+            return super::ContextMenuState::Disabled;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return super::ContextMenuState::EnabledStale;
+        };
+        let expected = expected_context_command(&exe, CONTEXT_MENU_TARGETS[0].1);
+        if existing.eq_ignore_ascii_case(&expected) {
+            super::ContextMenuState::EnabledCurrent
+        } else {
+            super::ContextMenuState::EnabledStale
+        }
+    }
+
+    pub fn set_context_menu(enabled: bool) -> Result<(), String> {
+        if !enabled {
+            for (subkey, _) in CONTEXT_MENU_TARGETS {
+                let subkey_w = wide(subkey);
+                let err = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr())) };
+                if err != ERROR_SUCCESS && err != ERROR_FILE_NOT_FOUND {
+                    return Err(format!("移除右键菜单失败 (错误码 {})", err.0));
+                }
+            }
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败: {e}"))?;
+        let icon = format!("\"{}\",0", exe.display());
+        for (subkey, placeholder) in CONTEXT_MENU_TARGETS {
+            write_reg_sz(subkey, None, CONTEXT_MENU_LABEL)?;
+            write_reg_sz(subkey, Some("Icon"), &icon)?;
+            let cmd_key = format!(r"{subkey}\command");
+            write_reg_sz(&cmd_key, None, &expected_context_command(&exe, placeholder))?;
+        }
+        Ok(())
     }
 
     pub fn show_file(path: &std::path::Path) -> Result<(), String> {
@@ -267,15 +561,20 @@ mod windows_impl {
         }
     }
 
-    pub fn relaunch_as_admin(minimized: bool) -> Result<(), String> {
+    pub fn relaunch_as_admin(minimized: bool, scan_path: Option<&str>) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
         let verb = wide("runas");
         let file = wide(&exe);
-        let params_str = if minimized {
-            "--elevated-relaunch --minimized"
-        } else {
-            "--elevated-relaunch"
-        };
+        let mut params_str = String::from("--elevated-relaunch");
+        if minimized {
+            params_str.push_str(" --minimized");
+        }
+        if let Some(path) = scan_path
+            && !path.is_empty()
+        {
+            params_str.push_str(" --scan ");
+            params_str.push_str(&super::quote_windows_arg(path));
+        }
         let params = wide(params_str);
 
         let ret = unsafe {
@@ -328,6 +627,80 @@ mod windows_impl {
             status == ERROR_SUCCESS && ty == REG_DWORD && val == 0
         }
     }
+
+    pub fn process_diagnostics() -> super::ProcessDiagnostics {
+        use windows::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows::Win32::System::Threading::GetProcessHandleCount;
+
+        unsafe {
+            let proc = GetCurrentProcess();
+            let mut mem = PROCESS_MEMORY_COUNTERS {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            let rss_bytes = if K32GetProcessMemoryInfo(
+                proc,
+                &mut mem,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+            .as_bool()
+            {
+                Some(mem.WorkingSetSize as u64)
+            } else {
+                None
+            };
+            let mut handles = 0u32;
+            let handle_count = if GetProcessHandleCount(proc, &mut handles).is_ok() {
+                Some(handles)
+            } else {
+                None
+            };
+            super::ProcessDiagnostics {
+                rss_bytes,
+                handle_count,
+                thread_count: None,
+            }
+        }
+    }
+
+    pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+        use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+
+        const CF_UNICODETEXT: u32 = 13;
+        let units = wide(text);
+        let byte_len = units.len() * std::mem::size_of::<u16>();
+
+        unsafe {
+            OpenClipboard(None).map_err(|e| format!("无法打开剪贴板，{e}"))?;
+            let result = (|| -> Result<(), String> {
+                EmptyClipboard().map_err(|e| format!("无法清空剪贴板，{e}"))?;
+                let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len)
+                    .map_err(|e| format!("分配剪贴板内存失败，{e}"))?;
+                let ptr = GlobalLock(mem) as *mut u16;
+                if ptr.is_null() {
+                    let _ = GlobalFree(Some(mem));
+                    return Err("锁定剪贴板内存失败".into());
+                }
+                std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+                let _ = GlobalUnlock(mem);
+                if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))).is_err() {
+                    let _ = GlobalFree(Some(mem));
+                    return Err("写入剪贴板失败".into());
+                }
+                Ok(())
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -355,12 +728,16 @@ mod linux_impl {
 
         // 不支持选中文件的桌面只打开父目录，避免把程序本身交给默认处理器。
         let parent = path.parent().ok_or("无法确定程序所在目录")?;
+        open_directory(parent)
+    }
+
+    pub fn open_directory(dir: &Path) -> Result<(), String> {
         let status = Command::new("xdg-open")
-            .arg(parent)
+            .arg(dir)
             .status()
             .map_err(|err| format!("无法启动文件管理器，{err}"))?;
         if !status.success() {
-            return Err("文件管理器无法打开程序所在目录".into());
+            return Err("文件管理器无法打开目标目录".into());
         }
         Ok(())
     }
@@ -424,7 +801,7 @@ mod linux_impl {
     }
 
     /// 通过 pkexec 弹出国产桌面（UOS / 银河麒麟）图形密码框，显式透传 DISPLAY/XAUTHORITY/WAYLAND_DISPLAY
-    pub fn relaunch_as_admin(minimized: bool) -> Result<(), String> {
+    pub fn relaunch_as_admin(minimized: bool, scan_path: Option<&str>) -> Result<(), String> {
         let pkexec =
             find_pkexec().ok_or_else(|| "系统未安装 pkexec，无法以管理员权限启动".to_string())?;
         let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
@@ -473,6 +850,11 @@ mod linux_impl {
         if minimized {
             cmd.arg("--minimized");
         }
+        if let Some(path) = scan_path
+            && !path.is_empty()
+        {
+            cmd.arg("--scan").arg(path);
+        }
 
         cmd.spawn()
             .map(|_| ())
@@ -505,6 +887,97 @@ mod linux_impl {
             .map(|v| v.to_ascii_lowercase().contains("dark"))
             .unwrap_or(false)
     }
+
+    pub fn process_diagnostics() -> super::ProcessDiagnostics {
+        let mut rss_bytes = None;
+        let mut thread_count = None;
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        rss_bytes = Some(kb.saturating_mul(1024));
+                    }
+                } else if let Some(rest) = line.strip_prefix("Threads:") {
+                    thread_count = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u32>().ok());
+                }
+            }
+        }
+        let handle_count = std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map(|rd| rd.count() as u32);
+        super::ProcessDiagnostics {
+            rss_bytes,
+            handle_count,
+            thread_count,
+        }
+    }
+
+    pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-copy", &[]));
+        }
+        candidates.push(("xclip", &["-selection", "clipboard"]));
+        candidates.push(("xsel", &["--clipboard", "--input"]));
+
+        for (bin, args) in candidates {
+            let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                continue;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return Ok(());
+            }
+        }
+        Err("未找到可用的剪贴板工具（wl-copy / xclip / xsel）".into())
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -539,5 +1012,15 @@ mod tests {
             "file:///%E7%A8%8B%E5%BA%8F/a%20%23%25.bin"
         );
         assert_eq!(file_uri(b"/usr/bin/a\xff"), "file:///usr/bin/a%FF");
+    }
+
+    #[test]
+    fn windows_arg_quoting_preserves_trailing_backslashes_and_quotes() {
+        assert_eq!(quote_windows_arg(r"E:\"), r#""E:\\""#);
+        assert_eq!(
+            quote_windows_arg(r"C:\My Docs\report.docx"),
+            r#""C:\My Docs\report.docx""#
+        );
+        assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
     }
 }

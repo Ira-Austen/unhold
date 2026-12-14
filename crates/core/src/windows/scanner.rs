@@ -1,4 +1,6 @@
-use crate::model::{AccessMode, LockEntry, LockTarget, ScanResult, UnholdError};
+use crate::model::{
+    AccessMode, LockEntry, LockTarget, ScanResult, ScannerDiagnostics, UnholdError,
+};
 use crate::risk::{assess_entry_risk, is_system_critical_process};
 use crate::windows::device::{build_dos_device_map, normalize_windows_path};
 use crate::windows::io_probe::sample_processes_write_bps;
@@ -7,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as DiskHandle};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -104,6 +107,7 @@ struct PidAcc {
     access_mode: Option<AccessMode>,
     locked_paths: Vec<PathBuf>,
     locked_paths_seen: HashSet<String>,
+    locked_paths_truncated: bool,
     raw_handles: Vec<u64>,
     fallback_name: Option<String>,
 }
@@ -111,6 +115,7 @@ struct PidAcc {
 /// 入口：根据扫描目标类型智能调度双引擎
 pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     let started = Instant::now();
+    target.validate_multiple()?;
     let dos_map = build_dos_device_map();
 
     let match_prefixes = build_normalized_prefixes(target, &dos_map);
@@ -168,6 +173,17 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                 &dos_map,
                 None,
                 true,
+                &mut acc_by_pid,
+                &mut inaccessible_process_count,
+            )?
+        }
+        LockTarget::Multiple(paths) => {
+            let include_cwd = paths.iter().any(|p| p.is_dir());
+            scan_handles_and_cwd(
+                &match_prefixes,
+                &dos_map,
+                None,
+                include_cwd,
                 &mut acc_by_pid,
                 &mut inaccessible_process_count,
             )?
@@ -239,6 +255,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
             risk,
             write_bytes_per_sec: proc_write_bps,
             locked_paths: acc.locked_paths,
+            locked_paths_truncated: acc.locked_paths_truncated,
             raw_handles: acc.raw_handles,
         });
     }
@@ -249,7 +266,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     // 设备级扫描的 device_write_bps 由卷级 IOCTL_DISK_PERFORMANCE 探测提供，不叠加进程级全盘 I/O
     let device_write_bps = match target {
         LockTarget::Device(_) => 0,
-        LockTarget::File(_) | LockTarget::Directory(_) => {
+        LockTarget::File(_) | LockTarget::Directory(_) | LockTarget::Multiple(_) => {
             entries.iter().map(|e| e.write_bytes_per_sec).sum()
         }
     };
@@ -341,10 +358,13 @@ fn query_volume_root(prefix: &str) -> Option<String> {
 }
 
 fn push_unique_path(acc: &mut PidAcc, path: PathBuf) {
+    let key = path.to_string_lossy().to_ascii_lowercase();
     if acc.locked_paths.len() >= MAX_LOCKED_PATHS_PER_ENTRY {
+        if !acc.locked_paths_seen.contains(&key) {
+            acc.locked_paths_truncated = true;
+        }
         return;
     }
-    let key = path.to_string_lossy().to_ascii_lowercase();
     if acc.locked_paths_seen.insert(key) {
         acc.locked_paths.push(path);
     }
@@ -789,6 +809,8 @@ struct PathResolverPool {
     workers: Vec<Mutex<Option<WorkerSlot>>>,
     retired: Mutex<Vec<RetiredWorker>>,
     max_retired: usize,
+    total_timeouts: AtomicU64,
+    total_exhausted: AtomicU64,
 }
 
 impl PathResolverPool {
@@ -797,12 +819,41 @@ impl PathResolverPool {
             workers: (0..slots).map(|_| Mutex::new(None)).collect(),
             retired: Mutex::new(Vec::new()),
             max_retired,
+            total_timeouts: AtomicU64::new(0),
+            total_exhausted: AtomicU64::new(0),
         }
     }
 
     fn global() -> &'static Self {
         static POOL: OnceLock<PathResolverPool> = OnceLock::new();
         POOL.get_or_init(|| Self::new(RESOLVER_SLOTS, MAX_HUNG_WORKER_REPLACEMENTS))
+    }
+
+    fn diagnostics(&self) -> ScannerDiagnostics {
+        let active_workers = self
+            .workers
+            .iter()
+            .filter(|slot| match slot.try_lock() {
+                Ok(guard) => guard.is_some(),
+                Err(_) => true,
+            })
+            .count();
+        let retired_workers = self
+            .retired
+            .lock()
+            .map(|mut retired| {
+                retired.retain(|entry| !entry.worker.is_finished());
+                retired.len()
+            })
+            .unwrap_or(0);
+        ScannerDiagnostics {
+            resolver_slots: self.workers.len(),
+            active_workers,
+            retired_workers,
+            max_retired_workers: self.max_retired,
+            total_handle_timeouts: self.total_timeouts.load(Ordering::Relaxed),
+            total_pool_exhausted: self.total_exhausted.load(Ordering::Relaxed),
+        }
     }
 
     fn resolve_on_slot(
@@ -813,10 +864,12 @@ impl PathResolverPool {
         target_volumes: Arc<Vec<String>>,
     ) -> ResolveOutcome {
         let Ok(mut guard) = self.workers[slot_idx % self.workers.len()].lock() else {
+            self.total_exhausted.fetch_add(1, Ordering::Relaxed);
             return ResolveOutcome::PoolExhausted;
         };
         {
             let Ok(mut retired) = self.retired.lock() else {
+                self.total_exhausted.fetch_add(1, Ordering::Relaxed);
                 return ResolveOutcome::PoolExhausted;
             };
             // 缓存只覆盖仍在执行的查询。结束后立即允许重试，避免永久黑名单及对象地址复用。
@@ -826,10 +879,12 @@ impl PathResolverPool {
                 .iter()
                 .any(|entry| entry.key == key && entry.target_volumes == target_volumes)
             {
+                self.total_timeouts.fetch_add(1, Ordering::Relaxed);
                 return ResolveOutcome::TimedOut;
             }
             if guard.is_none() {
                 if retired.len() >= self.max_retired {
+                    self.total_exhausted.fetch_add(1, Ordering::Relaxed);
                     return ResolveOutcome::PoolExhausted;
                 }
                 *guard = spawn_resolver_worker(slot_idx)
@@ -839,6 +894,7 @@ impl PathResolverPool {
         }
 
         let Some(slot) = guard.as_ref() else {
+            self.total_exhausted.fetch_add(1, Ordering::Relaxed);
             return ResolveOutcome::PoolExhausted;
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -849,6 +905,7 @@ impl PathResolverPool {
         };
         if slot.tx.send(task).is_err() {
             *guard = None;
+            self.total_exhausted.fetch_add(1, Ordering::Relaxed);
             return ResolveOutcome::PoolExhausted;
         }
 
@@ -856,6 +913,7 @@ impl PathResolverPool {
             Ok(outcome) => outcome,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 debug!("句柄路径查询超过 {HANDLE_RESOLVE_TIMEOUT_MS}ms，等待工作线程结束后重试");
+                self.total_timeouts.fetch_add(1, Ordering::Relaxed);
                 if let Some(slot) = guard.take()
                     && let Ok(mut retired) = self.retired.lock()
                 {
@@ -869,10 +927,15 @@ impl PathResolverPool {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 *guard = None;
+                self.total_exhausted.fetch_add(1, Ordering::Relaxed);
                 ResolveOutcome::PoolExhausted
             }
         }
     }
+}
+
+pub fn diagnostics() -> ScannerDiagnostics {
+    PathResolverPool::global().diagnostics()
 }
 
 fn spawn_resolver_worker(id: usize) -> std::io::Result<WorkerSlot> {
@@ -1531,5 +1594,36 @@ mod pool_tests {
             pool.resolve_on_slot(0, HandleKey::Object(1), new_handle(), targets),
             ResolveOutcome::Resolved(_)
         ));
+    }
+
+    #[test]
+    fn diagnostics_reports_timeouts_exhaustion_and_recovered_workers() {
+        let pool = PathResolverPool::new(1, 1);
+        let signal = block_worker(&pool);
+        assert_eq!(
+            pool.resolve_on_slot(0, HandleKey::Object(0x3333), new_handle(), Arc::default()),
+            ResolveOutcome::TimedOut
+        );
+        assert_eq!(
+            pool.resolve_on_slot(0, HandleKey::Object(0x4444), new_handle(), Arc::default()),
+            ResolveOutcome::PoolExhausted
+        );
+        let mid = pool.diagnostics();
+        assert_eq!(mid.resolver_slots, 1);
+        assert_eq!(mid.retired_workers, 1);
+        assert_eq!(mid.max_retired_workers, 1);
+        assert_eq!(mid.total_handle_timeouts, 1);
+        assert_eq!(mid.total_pool_exhausted, 1);
+
+        signal.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pool.diagnostics().retired_workers > 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let after = pool.diagnostics();
+        assert_eq!(after.retired_workers, 0);
+        assert_eq!(after.total_handle_timeouts, 1);
+        assert_eq!(after.total_pool_exhausted, 1);
     }
 }

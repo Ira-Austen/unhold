@@ -12,6 +12,7 @@ const MAX_LOCKED_PATHS_PER_ENTRY: usize = 16;
 /// 零依赖纯 Rust `/proc` 解析器（默认免 root，自动统计无权访问进程数）
 pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     let started = Instant::now();
+    target.validate_multiple()?;
     let prefixes: Vec<PathBuf> = target
         .root_paths()
         .into_iter()
@@ -30,7 +31,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
             scan_duration_ms: started.elapsed().as_millis() as u64,
         });
     }
-    if !matches!(target, LockTarget::Device(_)) && prefixes.iter().any(|p| !p.exists()) {
+    if matches!(target, LockTarget::File(_) | LockTarget::Directory(_)) && !prefixes[0].exists() {
         return Err(UnholdError::NotFound(target.display_label()));
     }
 
@@ -69,13 +70,19 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
         let mut access_mode: Option<AccessMode> = None;
         let mut locked_paths = Vec::new();
         let mut seen_paths = HashSet::new();
+        let mut locked_paths_truncated = false;
         let mut raw_handles = Vec::new();
 
         // 2. 检查当前工作目录 /proc/<pid>/cwd
         if let Ok(cwd) = fs::read_link(pid_dir.join("cwd")) {
             if path_matches_any(&cwd, &prefixes) {
                 access_mode = Some(merge_opt(access_mode, AccessMode::WorkingDir));
-                push_path(&mut locked_paths, &mut seen_paths, cwd);
+                push_path(
+                    &mut locked_paths,
+                    &mut seen_paths,
+                    &mut locked_paths_truncated,
+                    cwd,
+                );
             }
         }
 
@@ -96,7 +103,12 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                     .unwrap_or(AccessMode::Unknown);
 
                 access_mode = Some(merge_opt(access_mode, mode));
-                push_path(&mut locked_paths, &mut seen_paths, link_target);
+                push_path(
+                    &mut locked_paths,
+                    &mut seen_paths,
+                    &mut locked_paths_truncated,
+                    link_target,
+                );
                 if let Some(num) = fd_num {
                     if !raw_handles.contains(&num) {
                         raw_handles.push(num);
@@ -117,7 +129,12 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                             AccessMode::MemoryMapped
                         };
                         access_mode = Some(merge_opt(access_mode, mode));
-                        push_path(&mut locked_paths, &mut seen_paths, p);
+                        push_path(
+                            &mut locked_paths,
+                            &mut seen_paths,
+                            &mut locked_paths_truncated,
+                            p,
+                        );
                     }
                 }
             }
@@ -155,6 +172,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
             risk,
             write_bytes_per_sec: 0,
             locked_paths,
+            locked_paths_truncated,
             raw_handles,
         });
     }
@@ -182,7 +200,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     // 设备级扫描的 device_write_bps 由块设备 /sys/block/<dev>/stat 探测提供，不叠加进程级全盘 I/O
     let device_write_bps = match target {
         LockTarget::Device(_) => 0,
-        LockTarget::File(_) | LockTarget::Directory(_) => {
+        LockTarget::File(_) | LockTarget::Directory(_) | LockTarget::Multiple(_) => {
             entries.iter().map(|e| e.write_bytes_per_sec).sum()
         }
     };
@@ -205,8 +223,19 @@ fn merge_opt(cur: Option<AccessMode>, next: AccessMode) -> AccessMode {
     }
 }
 
-fn push_path(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, p: PathBuf) {
-    if out.len() < MAX_LOCKED_PATHS_PER_ENTRY && seen.insert(p.clone()) {
+fn push_path(
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+    truncated: &mut bool,
+    p: PathBuf,
+) {
+    if out.len() >= MAX_LOCKED_PATHS_PER_ENTRY {
+        if !seen.contains(&p) {
+            *truncated = true;
+        }
+        return;
+    }
+    if seen.insert(p.clone()) {
         out.push(p);
     }
 }

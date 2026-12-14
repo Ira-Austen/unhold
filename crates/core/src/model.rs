@@ -38,9 +38,18 @@ pub struct RemovableDevice {
     pub mount_points: Vec<PathBuf>,
     /// Linux: "sdb", Win: "\\\\.\\PhysicalDrive2"
     pub block_device: Option<String>,
+    /// 文件系统类型，如 "exFAT" / "NTFS" / "FAT32" / "ext4"
+    #[serde(default)]
+    pub file_system: Option<String>,
+    /// 硬件厂商与型号，如 "Kingston DataTraveler 3.0"
+    #[serde(default)]
+    pub model: Option<String>,
     pub kind: DeviceKind,
     pub total_bytes: u64,
     pub available_bytes: u64,
+    /// 是否为只读卷或只读介质（如 CD-ROM / DVD-ROM / 挂载 ISO / 写保护卡）
+    #[serde(default)]
+    pub is_read_only: bool,
     /// 是否支持物理弹仓（如光驱）
     pub can_eject_media: bool,
     /// Windows 表示支持系统安全移除，Linux 表示支持 UDisks2 断电。
@@ -63,15 +72,51 @@ impl RemovableDevice {
         self.block_device.as_deref().unwrap_or(&self.id)
     }
 
+    pub fn is_read_only_optical(&self) -> bool {
+        self.kind == DeviceKind::OpticalDrive
+            && self.total_bytes > 0
+            && (self.is_read_only || self.available_bytes == 0)
+    }
+
+    /// 是否具备可按“已用 / 总容量”展示的已挂载可写空间统计
+    pub fn has_usage_ratio(&self) -> bool {
+        self.total_bytes > 0 && !self.mount_points.is_empty() && !self.is_read_only_optical()
+    }
+
     pub fn used_bytes(&self) -> u64 {
-        self.total_bytes.saturating_sub(self.available_bytes)
+        if self.total_bytes == 0 || self.mount_points.is_empty() {
+            return 0;
+        }
+        self.total_bytes
+            .saturating_sub(self.available_bytes.min(self.total_bytes))
     }
 
     pub fn usage_ratio(&self) -> f32 {
-        if self.total_bytes == 0 {
+        if !self.has_usage_ratio() {
             0.0
         } else {
             (self.used_bytes() as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+
+    /// 面向 UI 与 CLI 的统一容量文案（区分无介质、未挂载、只读光盘与普通读写卷）
+    pub fn space_summary_zh(&self) -> String {
+        if self.total_bytes == 0 {
+            if self.kind == DeviceKind::OpticalDrive {
+                "无光盘或未就绪".into()
+            } else {
+                "未挂载或无介质".into()
+            }
+        } else if self.mount_points.is_empty() {
+            format!("未挂载 · 总容量 {}", format_bytes(self.total_bytes))
+        } else if self.is_read_only_optical() {
+            format!("光盘容量 {}（只读）", format_bytes(self.total_bytes))
+        } else {
+            format!(
+                "已用 {} / {}",
+                format_bytes(self.used_bytes()),
+                format_bytes(self.total_bytes)
+            )
         }
     }
 }
@@ -81,6 +126,7 @@ impl RemovableDevice {
 pub enum LockTarget {
     File(PathBuf),
     Directory(PathBuf),
+    Multiple(Vec<PathBuf>),
     Device(RemovableDevice),
 }
 
@@ -94,9 +140,53 @@ impl LockTarget {
         }
     }
 
+    pub fn from_paths(mut paths: Vec<PathBuf>) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        paths.retain(|p| seen.insert(p.clone()));
+        if paths.len() == 1 {
+            Self::from_path(paths.remove(0))
+        } else {
+            Self::Multiple(paths)
+        }
+    }
+
+    /// 多目标扫描必须覆盖全部输入。路径缺失时中止，避免把部分结果当成完整结果。
+    pub(crate) fn validate_multiple(&self) -> Result<(), UnholdError> {
+        let Self::Multiple(paths) = self else {
+            return Ok(());
+        };
+        if paths.is_empty() {
+            return Err(UnholdError::NotFound("空目标".into()));
+        }
+        for path in paths {
+            match path.try_exists() {
+                Ok(true) => {}
+                Ok(false) => return Err(UnholdError::NotFound(path.display().to_string())),
+                Err(err) => {
+                    return Err(UnholdError::System(format!(
+                        "无法检查 {}，{err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn display_label(&self) -> String {
         match self {
             Self::File(p) | Self::Directory(p) => p.display().to_string(),
+            Self::Multiple(paths) => match paths.as_slice() {
+                [] => "空目标".into(),
+                [only] => only.display().to_string(),
+                [first, ..] => {
+                    let name = first
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| first.display().to_string());
+                    format!("{} 等 {} 个目标", name, paths.len())
+                }
+            },
             Self::Device(d) => d.display_name.clone(),
         }
     }
@@ -104,6 +194,7 @@ impl LockTarget {
     pub fn root_paths(&self) -> Vec<PathBuf> {
         match self {
             Self::File(p) | Self::Directory(p) => vec![p.clone()],
+            Self::Multiple(paths) => paths.clone(),
             Self::Device(d) => d.mount_points.clone(),
         }
     }
@@ -178,6 +269,9 @@ pub struct LockEntry {
     pub write_bytes_per_sec: u64,
     /// 命中的具体文件路径列表（最多截断展示前 N 条）
     pub locked_paths: Vec<PathBuf>,
+    /// 是否因达到单进程路径记录上限而被截断
+    #[serde(default)]
+    pub locked_paths_truncated: bool,
     /// Win 句柄值或 Linux fd 编号（供进阶单句柄操作）
     pub raw_handles: Vec<u64>,
 }
@@ -266,6 +360,17 @@ impl IoProbeSample {
     pub fn is_active(&self) -> bool {
         self.write_bytes_per_sec > 0 || self.in_flight_io > 0
     }
+}
+
+/// 核心扫描器运行期诊断快照（仅内存统计，默认不落盘）
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannerDiagnostics {
+    pub resolver_slots: usize,
+    pub active_workers: usize,
+    pub retired_workers: usize,
+    pub max_retired_workers: usize,
+    pub total_handle_timeouts: u64,
+    pub total_pool_exhausted: u64,
 }
 
 /// 磁盘扫描与文件系统修复结果

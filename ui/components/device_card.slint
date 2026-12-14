@@ -6,8 +6,10 @@ export { ActionButton }
 export component DeviceCard inherits Rectangle {
     in property <DeviceItem> device;
     in property <bool> selected: false;
+    callback details-clicked(string);
     callback inspect-clicked(string);
     callback eject-clicked(string);
+    callback cancel-task-clicked(string);
     callback repair-clicked(string, string);
 
     background: Theme.surface;
@@ -68,7 +70,10 @@ export component DeviceCard inherits Rectangle {
                             horizontal-stretch: 0;
                             height: 20px;
                             border-radius: 10px;
-                            background: !device.probe-known ? Theme.caution-bg : device.is-writing ? Theme.danger-bg : Theme.safe-bg;
+                            background: device.busy && device.cancellable
+                                ? (device.is-writing ? Theme.danger-bg : Theme.caution-bg)
+                                : !device.probe-known ? Theme.caution-bg
+                                : device.is-writing ? Theme.danger-bg : Theme.safe-bg;
                             HorizontalLayout {
                                 padding-left: 8px;
                                 padding-right: 8px;
@@ -79,11 +84,20 @@ export component DeviceCard inherits Rectangle {
                                     height: 6px;
                                     border-radius: 3px;
                                     y: 7px;
-                                    background: !device.probe-known ? Theme.caution-fg : device.is-writing ? Theme.danger-fg : Theme.safe-fg;
+                                    background: device.busy && device.cancellable
+                                        ? (device.is-writing ? Theme.danger-fg : Theme.caution-fg)
+                                        : !device.probe-known ? Theme.caution-fg
+                                        : device.is-writing ? Theme.danger-fg : Theme.safe-fg;
                                 }
                                 Text {
-                                    text: !device.probe-known ? "写入未知" : device.is-writing ? "I/O " + device.write-rate-text : "空闲";
-                                    color: !device.probe-known ? Theme.caution-fg : device.is-writing ? Theme.danger-fg : Theme.safe-fg;
+                                    text: device.busy && device.cancellable
+                                        ? device.busy-label
+                                        : !device.probe-known ? "写入未知"
+                                        : device.is-writing ? "I/O " + device.write-rate-text : "空闲";
+                                    color: device.busy && device.cancellable
+                                        ? (device.is-writing ? Theme.danger-fg : Theme.caution-fg)
+                                        : !device.probe-known ? Theme.caution-fg
+                                        : device.is-writing ? Theme.danger-fg : Theme.safe-fg;
                                     font-size: 12px;
                                     font-weight: 400;
                                     vertical-alignment: center;
@@ -98,7 +112,9 @@ export component DeviceCard inherits Rectangle {
                     }
 
                     Text {
-                        text: device.mount-summary + "  ·  " + device.space-summary;
+                        text: device.mount-summary
+                            + (device.file-system != "" ? "  ·  " + device.file-system : "")
+                            + "  ·  " + device.space-summary;
                         color: Theme.text-secondary;
                         font-size: 12px;
                         overflow: elide;
@@ -115,6 +131,12 @@ export component DeviceCard inherits Rectangle {
                     spacing: 6px;
                     alignment: end;
 
+                    ActionButton {
+                        label: "详情";
+                        subtle: true;
+                        clicked => { root.details-clicked(device.id); }
+                    }
+
                     if device.can-repair : ActionButton {
                         label: "扫描修复";
                         subtle: true;
@@ -128,7 +150,14 @@ export component DeviceCard inherits Rectangle {
                         clicked => { root.inspect-clicked(device.id); }
                     }
 
-                    ActionButton {
+                    if device.busy && device.cancellable : ActionButton {
+                        label: "取消等待";
+                        danger: true;
+                        subtle: true;
+                        clicked => { root.cancel-task-clicked(device.id); }
+                    }
+
+                    if !(device.busy && device.cancellable) : ActionButton {
                         label: device.busy ? device.busy-label : "安全弹出";
                         primary: true;
                         enabled: !device.busy;
@@ -138,7 +167,7 @@ export component DeviceCard inherits Rectangle {
             }
         }
 
-        Rectangle {
+        if device.show-usage-bar : Rectangle {
             height: 4px;
             border-radius: 2px;
             background: Theme.surface-alt;

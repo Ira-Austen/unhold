@@ -4,14 +4,14 @@ set -euo pipefail
 # 用法:
 #   bash packaging/linux/build-portable.sh [VERSION] [--target <TRIPLE>] [--arch-label <LABEL>] [--glibc <VER>]
 # 示例:
-#   bash packaging/linux/build-portable.sh 0.3.0 --target x86_64-unknown-linux-gnu --glibc 2.28 --arch-label x86_64
-#   bash packaging/linux/build-portable.sh 0.3.0 --target aarch64-unknown-linux-gnu --glibc 2.28 --arch-label aarch64
-#   bash packaging/linux/build-portable.sh 0.3.0 --target loongarch64-unknown-linux-gnu --arch-label loongarch64
+#   bash packaging/linux/build-portable.sh --target x86_64-unknown-linux-gnu --glibc 2.28 --arch-label x86_64
+#   bash packaging/linux/build-portable.sh --target aarch64-unknown-linux-gnu --glibc 2.28 --arch-label aarch64
+#   bash packaging/linux/build-portable.sh --target loongarch64-unknown-linux-gnu --arch-label loongarch64
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-VERSION="0.3.0"
+VERSION=""
 TARGET=""
 ARCH_LABEL="$(uname -m)"
 GLIBC_VER=""
@@ -38,6 +38,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "$REPO_ROOT"
+
+if [[ -z "$VERSION" ]]; then
+    VERSION="$(awk -F'"' '
+        /^\[/ { package_section = ($0 ~ /^\[workspace\.package\]/) }
+        package_section && /^version[[:space:]]*=/ { print $2; exit }
+    ' Cargo.toml)"
+    [[ -n "$VERSION" ]] || { echo "无法读取工作区版本号" >&2; exit 1; }
+fi
 
 if [[ -n "$TARGET" ]]; then
     if [[ -n "$GLIBC_VER" ]]; then

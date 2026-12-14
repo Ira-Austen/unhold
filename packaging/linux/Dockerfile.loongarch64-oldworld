@@ -18,6 +18,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # 安装龙芯旧世界适配版 Rust 工具链（或挂载宿主机已安装好的旧世界 rustc/cargo）
 # 参考龙芯开源社区旧世界 Rust 发布页，亦可在龙芯旧世界宿主机直接执行：
-#   RUST_FONTCONFIG_DLOPEN=1 bash packaging/linux/build-portable.sh 0.1.0 --arch-label loongarch64-oldworld
+#   RUST_FONTCONFIG_DLOPEN=1 bash packaging/linux/build-portable.sh --arch-label loongarch64-oldworld
 WORKDIR /workspace
-CMD ["bash", "packaging/linux/build-portable.sh", "0.1.0", "--arch-label", "loongarch64-oldworld"]
+CMD ["bash", "packaging/linux/build-portable.sh", "--arch-label", "loongarch64-oldworld"]

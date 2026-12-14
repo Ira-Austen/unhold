@@ -20,11 +20,19 @@ fn main() {
             println!("cargo:rerun-if-changed=../../assets/icon.ico");
             res.set_icon("../../assets/icon.ico");
         }
-        let manifest_path = Path::new("../../packaging/windows/app.manifest");
-        if manifest_path.exists() {
-            println!("cargo:rerun-if-changed=../../packaging/windows/app.manifest");
-            res.set_manifest_file("../../packaging/windows/app.manifest");
-        }
+        println!("cargo:rerun-if-changed=../../packaging/windows/app.manifest");
+        let version = format!(
+            "{}.{}.{}.0",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH")
+        );
+        let manifest =
+            include_str!("../../packaging/windows/app.manifest").replace("@APP_VERSION@", &version);
+        let out_dir = std::env::var_os("OUT_DIR").expect("缺少 Cargo 输出目录");
+        let path = Path::new(&out_dir).join("app.manifest");
+        std::fs::write(&path, manifest).expect("生成 Windows 清单失败");
+        res.set_manifest_file(path.to_str().expect("Windows 清单路径不是 UTF-8"));
         res.set("ProductName", "unhold (松手)");
         res.set("FileDescription", "外置存储安全弹出与文件占用解除工具");
         if let Err(err) = res.compile() {

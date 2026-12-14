@@ -20,36 +20,67 @@ pub fn probe_device_write(
     device: &RemovableDevice,
     duration_ms: u64,
 ) -> Result<IoProbeSample, UnholdError> {
+    probe_devices_write(std::slice::from_ref(device), duration_ms)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Err(UnholdError::Unsupported("无法读取设备写入计数器".into())))
+}
+
+/// 批量采样多个可移动设备的写入速率与队列深度（单次窗口等待，避免设备越多刷新越慢）
+pub fn probe_devices_write(
+    devices: &[RemovableDevice],
+    duration_ms: u64,
+) -> Vec<Result<IoProbeSample, UnholdError>> {
+    if devices.is_empty() {
+        return Vec::new();
+    }
     let dur = duration_ms.clamp(100, 5000);
-    let target_paths = candidate_perf_paths(device);
+    let initial: Vec<_> = devices
+        .iter()
+        .map(|device| {
+            candidate_perf_paths(device)
+                .iter()
+                .find_map(|p| query_disk_perf(p))
+                .map(|sample| (sample, Instant::now()))
+        })
+        .collect();
 
-    let first = target_paths.iter().find_map(|p| query_disk_perf(p));
-    let (path_used, bytes1, queue1) =
-        first.ok_or_else(|| UnholdError::Unsupported("无法读取设备写入计数器".into()))?;
+    if initial.iter().all(Option::is_none) {
+        return devices
+            .iter()
+            .map(|_| Err(UnholdError::Unsupported("无法读取设备写入计数器".into())))
+            .collect();
+    }
 
-    let start = Instant::now();
     thread::sleep(Duration::from_millis(dur));
-    let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
 
-    let (_, bytes2, queue2) = query_disk_perf(&path_used)
-        .ok_or_else(|| UnholdError::System("设备写入复查失败".into()))?;
-    let delta_bytes = bytes2
-        .checked_sub(bytes1)
-        .ok_or_else(|| UnholdError::System("设备计数器已重置".into()))?;
-    let write_bps = delta_bytes.saturating_mul(1000) / elapsed_ms;
-    // QueueDepth 包含读请求与瞬时刷盘队列：仅当有实际写速率，或采样首尾均持续挂起队列时才上报
-    let in_flight_io = if write_bps > 0 || (queue1 > 0 && queue2 > 0) {
-        queue2 as u64
-    } else {
-        0
-    };
-
-    Ok(IoProbeSample {
-        write_bytes_per_sec: write_bps,
-        in_flight_io,
-        sample_duration_ms: elapsed_ms,
-        pending_dirty_bytes: 0,
-    })
+    initial
+        .into_iter()
+        .map(|first| {
+            let Some(((path_used, bytes1, queue1), start)) = first else {
+                return Err(UnholdError::Unsupported("无法读取设备写入计数器".into()));
+            };
+            let (_, bytes2, queue2) = query_disk_perf(&path_used)
+                .ok_or_else(|| UnholdError::System("设备写入复查失败".into()))?;
+            let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
+            let delta_bytes = bytes2
+                .checked_sub(bytes1)
+                .ok_or_else(|| UnholdError::System("设备计数器已重置".into()))?;
+            let write_bps = delta_bytes.saturating_mul(1000) / elapsed_ms;
+            // QueueDepth 包含读请求与瞬时刷盘队列：仅当有实际写速率，或采样首尾均持续挂起队列时才上报
+            let in_flight_io = if write_bps > 0 || (queue1 > 0 && queue2 > 0) {
+                queue2 as u64
+            } else {
+                0
+            };
+            Ok(IoProbeSample {
+                write_bytes_per_sec: write_bps,
+                in_flight_io,
+                sample_duration_ms: elapsed_ms,
+                pending_dirty_bytes: 0,
+            })
+        })
+        .collect()
 }
 
 fn candidate_perf_paths(device: &RemovableDevice) -> Vec<String> {

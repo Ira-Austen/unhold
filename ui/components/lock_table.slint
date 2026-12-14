@@ -1,15 +1,83 @@
 import { Theme, LockRow } from "../theme.slint";
 import { ActionButton } from "controls.slint";
 
+component ContextMenuItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> selected;
+    callback activated();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.activated(); } }
+    height: 30px;
+    border-radius: 6px;
+    background: (touch.has-hover || root.selected) && root.enabled ? Theme.accent-soft : transparent;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            color: root.enabled ? Theme.text-primary : Theme.text-muted;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.activated(); }
+    }
+}
+
+component InlinePathAction inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    height: 22px;
+    border-radius: 5px;
+    background: touch.has-hover ? Theme.accent-soft : Theme.surface;
+    border-width: 1px;
+    border-color: touch.has-hover ? Theme.accent : Theme.border;
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        Text {
+            text: root.label;
+            color: touch.has-hover ? Theme.accent : Theme.text-secondary;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component LockTable inherits Rectangle {
     in property <[LockRow]> rows;
     in property <string> summary-text;
     in property <int> inaccessible-count: 0;
     in property <bool> is-elevated: false;
+    in property <bool> supports-file-properties: false;
     private property <LockRow> menu-row;
     private property <Point> menu-position;
+    private property <int> menu-index: -1;
 
     callback open-process-location(int, int);
+    callback copy-text(string, string);
+    callback copy-process-exe-path(int, int);
+    callback copy-process-locked-paths(int, int);
+    callback open-path-location(string);
+    callback show-process-properties(int, int);
+    callback toggle-expand(int, int);
     callback release-window(int, int);
     callback release-graceful(int, int);
     callback release-handle(int, int);
@@ -21,15 +89,51 @@ export component LockTable inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
 
-    // 自动刷新会重建进程行，菜单单独保留右键按下时的记录。
+    // 自动刷新可能更新进程行，菜单单独保留右键按下时的记录。
     process-menu := PopupWindow {
-        width: 224px;
-        height: 78px;
-        x: min(root.menu-position.x + 3px, root.width - self.width);
+        width: 230px;
+        height: root.supports-file-properties ? 236px : 202px;
+        x: max(4px, min(root.menu-position.x + 3px, root.width - self.width - 4px));
         y: root.menu-position.y + self.height + 4px > root.height
-            ? root.menu-position.y - self.height - 4px : root.menu-position.y + 4px;
+            ? max(4px, root.menu-position.y - self.height - 4px)
+            : root.menu-position.y + 4px;
         close-policy: close-on-click-outside;
         forward-focus: menu-focus;
+
+        menu-focus := FocusScope {
+            // 根据当前可用操作构造导航顺序，跳过置灰项。
+            property <[int]> choices: root.menu-row.has-exe-path
+                ? (root.menu-row.locked-path-count > 0
+                    ? (root.supports-file-properties ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 3, 4])
+                    : (root.supports-file-properties ? [0, 1, 2, 5] : [0, 1, 2]))
+                : (root.menu-row.locked-path-count > 0 ? [1, 3, 4] : [1]);
+            property <int> current: root.menu-index < 0 ? -1 : self.choices[root.menu-index];
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    process-menu.close();
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.menu-index = root.menu-index + 1 >= self.choices.length ? 0 : root.menu-index + 1;
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    root.menu-index = root.menu-index <= 0 ? self.choices.length - 1 : root.menu-index - 1;
+                    return accept;
+                }
+                if event.text == Key.Return || event.text == Key.Space {
+                    let action = self.choices[max(0, root.menu-index)];
+                    if action == 0 { open-exe.activated(); }
+                    else if action == 1 { copy-pid.activated(); }
+                    else if action == 2 { copy-exe.activated(); }
+                    else if action == 3 { copy-paths.activated(); }
+                    else if action == 4 { open-folder.activated(); }
+                    else { properties.activated(); }
+                    return accept;
+                }
+                return reject;
+            }
+        }
 
         Rectangle {
             background: Theme.surface;
@@ -42,9 +146,10 @@ export component LockTable inherits Rectangle {
 
             VerticalLayout {
                 padding: 5px;
-                spacing: 4px;
+                spacing: 3px;
 
                 HorizontalLayout {
+                    height: 24px;
                     padding-left: 9px;
                     padding-right: 9px;
                     spacing: 10px;
@@ -68,64 +173,66 @@ export component LockTable inherits Rectangle {
 
                 Rectangle { height: 1px; background: Theme.border; }
 
-                menu-focus := FocusScope {
-                    height: 34px;
-                    property <bool> keyboard-selection;
-                    accessible-role: button;
-                    accessible-enabled: root.menu-row.has-exe-path;
-                    accessible-label: action-label.text;
-                    accessible-action-default => { self.activate(); }
-
-                    function activate() {
-                        if root.menu-row.has-exe-path {
-                            process-menu.close();
-                            root.open-process-location(root.menu-row.pid, root.menu-row.batch);
-                        }
+                open-exe := ContextMenuItem {
+                    selected: menu-focus.current == 0;
+                    label: root.menu-row.has-exe-path ? "打开程序所在位置" : "无法获取程序路径";
+                    enabled: root.menu-row.has-exe-path;
+                    activated => {
+                        process-menu.close();
+                        root.open-process-location(root.menu-row.pid, root.menu-row.batch);
                     }
+                }
 
-                    key-pressed(event) => {
-                        if event.text == Key.DownArrow || event.text == Key.UpArrow {
-                            self.keyboard-selection = true;
-                            return accept;
-                        }
-                        if event.text == Key.Return || event.text == Key.Space {
-                            self.activate();
-                            return accept;
-                        }
-                        return reject;
+                copy-pid := ContextMenuItem {
+                    selected: menu-focus.current == 1;
+                    label: "复制 PID (" + root.menu-row.pid + ")";
+                    enabled: true;
+                    activated => {
+                        process-menu.close();
+                        root.copy-text("" + root.menu-row.pid, "PID");
                     }
+                }
 
-                    Rectangle {
-                        border-radius: 6px;
-                        background: menu-touch.has-hover || (menu-focus.keyboard-selection && root.menu-row.has-exe-path)
-                            ? Theme.accent-soft : transparent;
-                        HorizontalLayout {
-                            padding-left: 9px;
-                            spacing: 9px;
-                            Path {
-                                width: 18px;
-                                height: 18px;
-                                y: 8px;
-                                viewbox-width: 20;
-                                viewbox-height: 20;
-                                stroke: root.menu-row.has-exe-path ? Theme.accent : Theme.text-muted;
-                                stroke-width: 1.5px;
-                                stroke-line-join: round;
-                                commands: "M 2 16 V 4 Q 2 3 3 3 H 8 L 10 5 H 16 Q 17 5 17 6 V 8 M 2 16 L 4 8 H 19 L 17 16 Z";
-                            }
-                            action-label := Text {
-                                text: root.menu-row.has-exe-path ? "打开文件所在位置" : "无法获取程序路径";
-                                color: root.menu-row.has-exe-path ? Theme.text-primary : Theme.text-muted;
-                                font-size: 13px;
-                                vertical-alignment: center;
-                            }
-                        }
+                copy-exe := ContextMenuItem {
+                    selected: menu-focus.current == 2;
+                    label: "复制程序路径";
+                    enabled: root.menu-row.has-exe-path;
+                    activated => {
+                        process-menu.close();
+                        root.copy-process-exe-path(root.menu-row.pid, root.menu-row.batch);
                     }
+                }
 
-                    menu-touch := TouchArea {
-                        enabled: root.menu-row.has-exe-path;
-                        mouse-cursor: pointer;
-                        clicked => { menu-focus.activate(); }
+                copy-paths := ContextMenuItem {
+                    selected: menu-focus.current == 3;
+                    label: root.menu-row.locked-path-count > 1
+                        ? "复制全部占用路径 (" + root.menu-row.locked-path-count + ")"
+                        : "复制占用路径";
+                    enabled: root.menu-row.locked-path-count > 0;
+                    activated => {
+                        process-menu.close();
+                        root.copy-process-locked-paths(root.menu-row.pid, root.menu-row.batch);
+                    }
+                }
+
+                open-folder := ContextMenuItem {
+                    selected: menu-focus.current == 4;
+                    label: "打开占用文件所在目录";
+                    enabled: root.menu-row.sample-path != "";
+                    activated => {
+                        process-menu.close();
+                        root.open-path-location(root.menu-row.sample-path);
+                    }
+                }
+
+                properties := ContextMenuItem {
+                    visible: root.supports-file-properties;
+                    selected: menu-focus.current == 5;
+                    label: "查看程序属性";
+                    enabled: root.supports-file-properties && root.menu-row.has-exe-path;
+                    activated => {
+                        process-menu.close();
+                        root.show-process-properties(root.menu-row.pid, root.menu-row.batch);
                     }
                 }
             }
@@ -156,7 +263,7 @@ export component LockTable inherits Rectangle {
 
                 if root.rows.length > 0 && root.inaccessible-count == 0 : Text {
                     width: parent.width;
-                    text: "右键查看程序位置";
+                    text: "点击路径展开详情 · 右键更多操作";
                     visible: summary.preferred-width + self.preferred-width + 12px <= parent.width;
                     color: Theme.text-muted;
                     font-size: 12px;
@@ -198,7 +305,7 @@ export component LockTable inherits Rectangle {
                 y: 0px;
                 width: parent.width;
                 height: parent.height;
-                content-width: parent.width - (self.content-height > self.height ? 8px : 0px);
+                content-width: parent.width - 8px;
                 content-height: list-col.preferred-height;
 
                 list-col := VerticalLayout {
@@ -232,6 +339,7 @@ export component LockTable inherits Rectangle {
                         row-touch := TouchArea {
                             pointer-event(event) => {
                                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                    root.menu-index = -1;
                                     root.menu-row = row;
                                     root.menu-position = {
                                         x: self.absolute-position.x + self.mouse-x - root.absolute-position.x,
@@ -242,108 +350,197 @@ export component LockTable inherits Rectangle {
                             }
                         }
 
-                        HorizontalLayout {
+                        VerticalLayout {
                             padding: 9px;
                             padding-left: 12px;
-                            spacing: 12px;
+                            spacing: 6px;
 
-                            Rectangle {
-                                width: 50px;
-                                property <color> signal: row.risk-level == 2 ? Theme.danger-fg
-                                    : row.risk-level == 1 ? Theme.caution-fg : Theme.safe-fg;
+                            HorizontalLayout {
+                                spacing: 12px;
+
                                 Rectangle {
-                                    x: 0px;
-                                    width: 7px;
-                                    height: 7px;
-                                    border-radius: 4px;
-                                    background: parent.signal;
-                                }
-                                Text {
-                                    x: 13px;
-                                    text: row.risk-label;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                    color: parent.signal;
-                                    vertical-alignment: center;
-                                }
-                            }
-
-                            VerticalLayout {
-                                spacing: 4px;
-                                padding-left: min(row.depth, 3) * 12px;
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    min-width: 0px;
-
-                                    Text {
-                                        text: (row.depth > 0 ? "└ " : "") + row.name;
-                                        color: Theme.text-primary;
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                        min-width: 40px;
-                                        max-width: 240px;
-                                        horizontal-stretch: 0;
+                                    width: 50px;
+                                    property <color> signal: row.risk-level == 2 ? Theme.danger-fg
+                                        : row.risk-level == 1 ? Theme.caution-fg : Theme.safe-fg;
+                                    Rectangle {
+                                        x: 0px;
+                                        width: 7px;
+                                        height: 7px;
+                                        border-radius: 4px;
+                                        background: parent.signal;
                                     }
-
                                     Text {
-                                        text: "PID " + row.pid + " · " + row.access-label
-                                            + (row.write-rate-text != "" ? " · " + row.write-rate-text : "");
-                                        color: row.risk-level == 2 ? Theme.danger-fg : Theme.text-muted;
+                                        x: 13px;
+                                        text: row.risk-label;
                                         font-size: 12px;
+                                        font-weight: 600;
+                                        color: parent.signal;
                                         vertical-alignment: center;
-                                        overflow: elide;
-                                        min-width: row.write-rate-text == "" ? 124px : 190px;
-                                        horizontal-stretch: 1;
                                     }
                                 }
 
-                                if row.sample-path != "" : Text {
-                                    text: row.sample-path;
-                                    color: Theme.text-muted;
-                                    font-size: 12px;
-                                    overflow: elide;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    padding-left: min(row.depth, 3) * 12px;
+                                    horizontal-stretch: 1;
                                     min-width: 0px;
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        min-width: 0px;
+
+                                        Text {
+                                            text: (row.depth > 0 ? "└ " : "") + row.name;
+                                            color: Theme.text-primary;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            min-width: 40px;
+                                            max-width: 240px;
+                                            horizontal-stretch: 0;
+                                        }
+
+                                        Text {
+                                            text: "PID " + row.pid + " · " + row.access-label
+                                                + (row.write-rate-text != "" ? " · " + row.write-rate-text : "");
+                                            color: row.risk-level == 2 ? Theme.danger-fg : Theme.text-muted;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            min-width: row.write-rate-text == "" ? 124px : 190px;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+
+                                    if row.locked-path-count > 0 : Rectangle {
+                                        height: 20px;
+                                        border-radius: 4px;
+                                        background: expand-touch.has-hover ? Theme.accent-soft : transparent;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            min-width: 0px;
+
+                                            Text {
+                                                text: row.expanded
+                                                    ? ("已记录 " + row.locked-path-count + (row.locked-paths-truncated ? "+" : "") + " 个占用路径")
+                                                    : row.sample-path;
+                                                color: expand-touch.has-hover ? Theme.accent : Theme.text-muted;
+                                                font-size: 12px;
+                                                overflow: elide;
+                                                min-width: 0px;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: row.expanded
+                                                    ? "收起 ▴"
+                                                    : (row.locked-path-count > 1
+                                                        ? ("+" + (row.locked-path-count - 1) + (row.locked-paths-truncated ? "+" : "") + " 展开 ▾")
+                                                        : "详情 ▾");
+                                                color: Theme.accent;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-stretch: 0;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        expand-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.toggle-expand(row.pid, row.batch); }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: end;
+
+                                        if row.is-explorer : ActionButton {
+                                            label: "关闭窗口";
+                                            primary: true;
+                                            enabled: row.can-release && row.risk-level < 2;
+                                            clicked => { root.release-window(row.pid, row.batch); }
+                                        }
+
+                                        if !row.is-explorer && !row.is-critical : ActionButton {
+                                            label: "优雅退出";
+                                            enabled: row.can-release && row.risk-level < 2;
+                                            clicked => { root.release-graceful(row.pid, row.batch); }
+                                        }
+
+                                        if row.has-handles && row.risk-level == 0 : ActionButton {
+                                            label: "断开句柄";
+                                            enabled: row.can-release && row.risk-level < 2;
+                                            clicked => { root.release-handle(row.pid, row.batch); }
+                                        }
+
+                                        if !row.is-critical : ActionButton {
+                                            label: "强制结束";
+                                            danger: true;
+                                            subtle: true;
+                                            enabled: row.can-release && row.risk-level < 2;
+                                            clicked => { root.release-kill-request(row.pid, row.name, row.risk-level, row.batch); }
+                                        }
+                                    }
                                 }
                             }
 
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 0;
+                            if row.expanded && row.locked-paths.length > 0 : Rectangle {
+                                border-radius: 6px;
+                                background: Theme.surface-alt;
+                                border-width: 1px;
+                                border-color: Theme.border;
 
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    alignment: end;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 5px;
 
-                                    if row.is-explorer : ActionButton {
-                                        label: "关闭窗口";
-                                        primary: true;
-                                        enabled: row.can-release && row.risk-level < 2;
-                                        clicked => { root.release-window(row.pid, row.batch); }
+                                    for path[pidx] in row.locked-paths : HorizontalLayout {
+                                        spacing: 8px;
+                                        min-width: 0px;
+
+                                        Text {
+                                            text: ((pidx + 1 == row.locked-paths.length && !row.locked-paths-truncated) ? "└ " : "├ ") + path;
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            horizontal-stretch: 0;
+                                            alignment: end;
+
+                                            InlinePathAction {
+                                                label: "复制";
+                                                clicked => { root.copy-text(path, "占用路径"); }
+                                            }
+
+                                            InlinePathAction {
+                                                label: "定位";
+                                                clicked => { root.open-path-location(path); }
+                                            }
+                                        }
                                     }
 
-                                    if !row.is-explorer && !row.is-critical : ActionButton {
-                                        label: "优雅退出";
-                                        enabled: row.can-release && row.risk-level < 2;
-                                        clicked => { root.release-graceful(row.pid, row.batch); }
-                                    }
-
-                                    if row.has-handles && row.risk-level == 0 : ActionButton {
-                                        label: "断开句柄";
-                                        enabled: row.can-release && row.risk-level < 2;
-                                        clicked => { root.release-handle(row.pid, row.batch); }
-                                    }
-
-                                    if !row.is-critical : ActionButton {
-                                        label: "强制结束";
-                                        danger: true;
-                                        subtle: true;
-                                        enabled: row.can-release && row.risk-level < 2;
-                                        clicked => { root.release-kill-request(row.pid, row.name, row.risk-level, row.batch); }
+                                    if row.locked-paths-truncated : Text {
+                                        text: "└ 已达单进程记录上限（16 条），可能还有更多占用路径";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
                                     }
                                 }
                             }
