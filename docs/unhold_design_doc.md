@@ -242,7 +242,7 @@ pub struct LockEntry {
 pub struct ScanResult {
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe_error: Option<String>,    // 设备采样失败时保留原因
+    pub probe_error: Option<String>,    // 保留磁盘句柄查询超时或设备采样失败的原因
     pub entries: Vec<LockEntry>,
     pub device_write_bps: u64,          // 目标设备实时写入速率 (Bytes/s)
     pub in_flight_io: u64,              // 设备未完成在途 I/O 数量
@@ -312,7 +312,8 @@ pub trait VolumeEjector: Send + Sync {
 > **强制实现方案**：
 > 1. 以只读方式打开当前可执行文件，动态探测 `File` 类型索引，仅处理对应的文件句柄。
 > 2. `DuplicateHandle` 复制句柄后，立即调用 `GetFileType(dup)`，**仅保留 `FILE_TYPE_DISK`**，直接丢弃 `FILE_TYPE_PIPE` 和 `FILE_TYPE_CHAR`。
-> 3. 线程池对每个磁盘句柄的路径解析设置 **50 ms** 超时。超时或解析失败时报告扫描不完整，阻止依赖该结果的操作。超时线程退出后恢复可用容量。
+> 3. 工作线程先查询 `FileVolumeNameInformation`，仅当确定句柄属于其他卷时跳过路径解析。目标卷映射或卷查询失败时，回退到完整路径查询。
+> 4. 每个磁盘句柄的卷名和路径查询共用 **50 ms** 超时。按目标卷与内核对象识别仍在阻塞的查询，系统隐藏对象地址时改用进程 ID 和句柄值。超时线程退出后恢复容量并允许重试。超时期间保留已确认的占用，用 `probe_error` 报告扫描不完整，阻止依赖该结果的操作。线程池耗尽时返回错误。
 
 - **访问模式判定**：读取 `SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX.GrantedAccess`：
   - 若包含 `FILE_WRITE_DATA (0x0002)`、`FILE_APPEND_DATA (0x0004)` 或 `GENERIC_WRITE (0x40000000)` → `AccessMode::Write`。

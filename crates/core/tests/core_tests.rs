@@ -13,6 +13,7 @@ struct MockEngine {
     fail_release: bool,
     fail_probe: Option<usize>,
     fail_scan: Option<usize>,
+    incomplete_scan: bool,
     swap_after_scan: bool,
     incomplete_eject: bool,
     probes: AtomicUsize,
@@ -67,7 +68,9 @@ impl LockScanner for MockEngine {
             } else {
                 self.entries.clone()
             },
-            probe_error: None,
+            probe_error: self
+                .incomplete_scan
+                .then(|| "扫描不完整，句柄查询超时".into()),
             device_write_bps: 0,
             in_flight_io: 0,
             inaccessible_process_count: 0,
@@ -572,6 +575,29 @@ fn manual_release_rechecks_process_target_and_activity() {
         );
         assert!(result.is_err());
         assert!(engine.released_actions.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn incomplete_scan_preserves_evidence_and_blocks_release_even_when_volume_is_idle() {
+    for fail_probe in [None, Some(0)] {
+        let mut engine = mock_busy(AccessMode::ReadOnly);
+        engine.incomplete_scan = true;
+        engine.fail_probe = fail_probe;
+        let scan = unhold_core::scan_with_activity(
+            &engine,
+            &LockTarget::Device(MockEngine::sample_device()),
+            500,
+        )
+        .unwrap();
+        assert_eq!(scan.entries.len(), 1);
+        let reason = scan.probe_error.as_deref().unwrap();
+        assert!(reason.contains("句柄查询超时"));
+        assert_eq!(reason.contains("模拟采样失败"), fail_probe.is_some());
+        assert!(unhold_core::require_idle(scan).is_err());
+        assert!(auto_eject(&engine).is_err());
+        assert!(engine.released_actions.lock().unwrap().is_empty());
+        assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 1);
     }
 }
 

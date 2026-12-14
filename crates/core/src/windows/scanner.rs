@@ -5,18 +5,18 @@ use crate::windows::io_probe::sample_processes_write_bps;
 use crate::windows::{OwnedHandle, from_wide_null, to_wide_null};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as DiskHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use windows::Wdk::Foundation::{NtQueryObject, OBJECT_INFORMATION_CLASS};
+use windows::Wdk::Storage::FileSystem::{FileVolumeNameInformation, NtQueryInformationFile};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
 use windows::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE,
     STATUS_INFO_LENGTH_MISMATCH,
 };
 use windows::Win32::Security::{
@@ -26,13 +26,14 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
     FILE_NAME_NORMALIZED, FILE_SHARE_NONE, FILE_TYPE_DISK, FILE_WRITE_DATA,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileType, GetFinalPathNameByHandleW, OPEN_EXISTING,
-    VOLUME_NAME_DOS,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileType, GetFinalPathNameByHandleW, GetVolumePathNameW,
+    OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::System::RestartManager::{
     CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
     RmStartSession,
@@ -54,6 +55,7 @@ const GENERIC_WRITE_MASK: u32 = 0x4000_0000;
 const MAX_LOCKED_PATHS_PER_ENTRY: usize = 16;
 const HANDLE_RESOLVE_TIMEOUT_MS: u64 = 50;
 const MAX_HUNG_WORKER_REPLACEMENTS: usize = 64;
+const RESOLVER_SLOTS: usize = 4;
 
 /// 严格采用原生字长 (`usize`)，确保 64 位 (x86_64) 与 32 位 (i686) 结构体布局完全正确
 #[repr(C)]
@@ -119,7 +121,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     let mut acc_by_pid: HashMap<u32, PidAcc> = HashMap::new();
     let mut inaccessible_process_count = 0u32;
 
-    match target {
+    let timed_out = match target {
         LockTarget::File(path) => {
             if !path.exists() {
                 return Err(UnholdError::NotFound(path.display().to_string()));
@@ -141,9 +143,10 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                     false,
                     &mut acc_by_pid,
                     &mut inaccessible_process_count,
-                )?;
+                )?
             } else if is_file_exclusively_unlocked(path) {
                 // 能以独占方式打开说明确实无占用，直接高速返回
+                0
             } else {
                 // Restart Manager 未报告但文件确实被锁，回退到系统句柄全量扫描
                 scan_handles_and_cwd(
@@ -153,7 +156,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                     false,
                     &mut acc_by_pid,
                     &mut inaccessible_process_count,
-                )?;
+                )?
             }
         }
         LockTarget::Directory(path) => {
@@ -167,19 +170,17 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                 true,
                 &mut acc_by_pid,
                 &mut inaccessible_process_count,
-            )?;
+            )?
         }
-        LockTarget::Device(_) => {
-            scan_handles_and_cwd(
-                &match_prefixes,
-                &dos_map,
-                None,
-                true,
-                &mut acc_by_pid,
-                &mut inaccessible_process_count,
-            )?;
-        }
-    }
+        LockTarget::Device(_) => scan_handles_and_cwd(
+            &match_prefixes,
+            &dos_map,
+            None,
+            true,
+            &mut acc_by_pid,
+            &mut inaccessible_process_count,
+        )?,
+    };
 
     // 移除自身进程（防误报自己）
     let self_pid = unsafe { GetCurrentProcessId() };
@@ -255,7 +256,8 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
 
     Ok(ScanResult {
         target: target.display_label(),
-        probe_error: None,
+        // 保留已确认的占用。require_idle 和界面会阻止依据不完整结果释放或删除。
+        probe_error: (timed_out > 0).then(|| format!("扫描不完整，{timed_out} 个磁盘句柄查询超时")),
         entries,
         device_write_bps,
         in_flight_io: 0,
@@ -291,6 +293,51 @@ fn path_matches_prefixes(candidate: &str, prefixes: &[String]) -> bool {
         }
     }
     false
+}
+
+fn build_target_volumes(
+    prefixes: &[String],
+    dos_map: &[(String, String)],
+    volume_root: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut volumes = Vec::new();
+    for prefix in prefixes {
+        let Some(root) = volume_root(prefix) else {
+            return Vec::new();
+        };
+        let Some((volume, _)) = dos_map
+            .iter()
+            .find(|(_, drive)| root.trim_end_matches('\\').eq_ignore_ascii_case(drive))
+        else {
+            // 无法确认卷身份时禁用过滤，包括 UNC 和没有盘符的挂载目录。
+            return Vec::new();
+        };
+        let Some(device) = volume.strip_prefix(r"\Device\") else {
+            return Vec::new();
+        };
+        // SUBST、网络盘和带子路径的设备别名不能直接与卷设备名比较。
+        if device.is_empty() || device.contains('\\') {
+            return Vec::new();
+        }
+        if !volumes.contains(volume) {
+            volumes.push(volume.clone());
+        }
+    }
+    volumes
+}
+
+fn query_volume_root(prefix: &str) -> Option<String> {
+    if !matches!(prefix.as_bytes(), [drive, b':'] | [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    if prefix.len() == 2 {
+        return Some(prefix.to_string());
+    }
+    let path = to_wide_null(prefix);
+    let mut root = vec![0u16; path.len() + 1];
+    unsafe { GetVolumePathNameW(PCWSTR(path.as_ptr()), &mut root) }.ok()?;
+    Some(from_wide_null(&root))
 }
 
 fn push_unique_path(acc: &mut PidAcc, path: PathBuf) {
@@ -484,7 +531,7 @@ fn scan_handles_and_cwd(
     include_cwd: bool,
     acc_by_pid: &mut HashMap<u32, PidAcc>,
     inaccessible_process_count: &mut u32,
-) -> Result<(), UnholdError> {
+) -> Result<usize, UnholdError> {
     let file_type_idx = file_object_type_index()?;
     let buf = query_system_handles_raw()?;
     let self_pid = unsafe { GetCurrentProcessId() };
@@ -493,15 +540,11 @@ fn scan_handles_and_cwd(
 
     // 按 PID 分组仅属于 File 类型的句柄，减少 OpenProcess 调用次数
     let mut handles_by_pid: HashMap<u32, Vec<(usize, u32, usize)>> = HashMap::new();
-    let mut live_file_objects: HashSet<usize> = HashSet::new();
     for entry in iter_system_handles(&buf) {
         if entry.object_type_index != file_type_idx {
             continue;
         }
         let object_ptr = entry.object as usize;
-        if only_pids.is_none() && object_ptr != 0 {
-            live_file_objects.insert(object_ptr);
-        }
         let pid = entry.unique_process_id as u32;
         if pid <= 4 || pid == self_pid {
             continue;
@@ -511,20 +554,23 @@ fn scan_handles_and_cwd(
         {
             continue;
         }
-        handles_by_pid
-            .entry(pid)
-            .or_default()
-            .push((entry.handle_value, entry.granted_access, object_ptr));
+        handles_by_pid.entry(pid).or_default().push((
+            entry.handle_value,
+            entry.granted_access,
+            object_ptr,
+        ));
     }
 
-    if only_pids.is_none() {
-        pool.retain_live_hung_objects(&live_file_objects);
-    }
-    let known_hung = pool.snapshot_hung_objects();
+    let target_volumes = Arc::new(build_target_volumes(
+        match_prefixes,
+        dos_map,
+        query_volume_root,
+    ));
     let current_proc = unsafe { GetCurrentProcess() };
 
-    // 收集所有待解析的 (pid, raw_val, granted_access, dup_handle, object_ptr) 并通过 4 线程并行解析
-    let mut disk_handles: Vec<(u32, usize, u32, usize, usize)> = Vec::new();
+    // 分组后直接把复制句柄移交给工作线程，及时释放已处理的句柄。
+    let mut groups = [const { Vec::new() }; RESOLVER_SLOTS];
+    let mut next_slot = 0;
     for (pid, handles) in handles_by_pid {
         let Some(src_proc) = unsafe {
             OpenProcess(
@@ -540,9 +586,6 @@ fn scan_handles_and_cwd(
         };
 
         for (raw_val, granted_access, object_ptr) in handles {
-            if object_ptr != 0 && known_hung.contains(&object_ptr) {
-                continue;
-            }
             let mut dup = HANDLE::default();
             let dup_ok = unsafe {
                 DuplicateHandle(
@@ -559,81 +602,77 @@ fn scan_handles_and_cwd(
                 continue;
             }
 
+            // DuplicateHandle 成功后立即接管所有权，包括过滤、提交失败和异常退出的分支。
+            let handle = unsafe { DiskHandle::from_raw_handle(dup.0) };
             // 铁律 2：严格仅保留 FILE_TYPE_DISK，立即丢弃管道 (FILE_TYPE_PIPE) 和字符设备 (FILE_TYPE_CHAR)
             let ftype = unsafe { GetFileType(dup) };
             if ftype != FILE_TYPE_DISK {
-                unsafe {
-                    let _ = CloseHandle(dup);
-                }
                 continue;
             }
 
-            disk_handles.push((pid, raw_val, granted_access, dup.0 as usize, object_ptr));
+            groups[next_slot].push(DiskCandidate {
+                pid,
+                raw_handle: raw_val,
+                access: granted_access,
+                key: HandleKey::new(object_ptr, pid, raw_val),
+                handle,
+            });
+            next_slot = (next_slot + 1) % RESOLVER_SLOTS;
         }
     }
 
-    // 铁律 3：按工作槽数并发提交给固定工作线程池，单句柄 50ms 防死锁超时
-    let mut pool_exhausted_count = 0usize;
-    let resolved_hits: Vec<(u32, usize, u32, String)> = if disk_handles.len() <= 32 {
-        let mut local = Vec::with_capacity(disk_handles.len());
-        for (pid, raw_val, access, dup_raw, object_ptr) in disk_handles {
-            if object_ptr != 0 && pool.is_hung_object(object_ptr) {
-                unsafe {
-                    let _ = CloseHandle(HANDLE(dup_raw as *mut c_void));
-                }
-                continue;
-            }
-            match pool.resolve_disk_handle_path(HANDLE(dup_raw as *mut c_void)) {
-                ResolveOutcome::Resolved(path) => local.push((pid, raw_val, access, path)),
-                ResolveOutcome::Unresolvable => {}
-                ResolveOutcome::TimedOut => pool.mark_hung_object(object_ptr),
-                ResolveOutcome::PoolExhausted => pool_exhausted_count += 1,
-            }
-        }
-        local
-    } else {
-        let chunks = 4.min(disk_handles.len());
-        let chunk_size = disk_handles.len().div_ceil(chunks);
-        let mut results = Vec::new();
-        thread::scope(|s| {
-            let mut join_handles = Vec::with_capacity(chunks);
-            for (slot_idx, chunk) in disk_handles.chunks(chunk_size).enumerate() {
-                join_handles.push(s.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
+    let mut resolved_hits = Vec::new();
+    let mut timed_out = 0usize;
+    let mut exhausted = 0usize;
+    thread::scope(|scope| {
+        let tasks: Vec<_> = groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, chunk)| !chunk.is_empty())
+            .map(|(slot, chunk)| {
+                let target_volumes = &target_volumes;
+                scope.spawn(move || {
+                    let mut hits = Vec::new();
+                    let mut timed_out = 0usize;
                     let mut exhausted = 0usize;
-                    for &(pid, raw_val, access, dup_raw, object_ptr) in chunk {
-                        if object_ptr != 0 && pool.is_hung_object(object_ptr) {
-                            unsafe {
-                                let _ = CloseHandle(HANDLE(dup_raw as *mut c_void));
-                            }
-                            continue;
-                        }
-                        match pool.resolve_on_slot(slot_idx, HANDLE(dup_raw as *mut c_void)) {
-                            ResolveOutcome::Resolved(path) => {
-                                local.push((pid, raw_val, access, path));
-                            }
-                            ResolveOutcome::Unresolvable => {}
-                            ResolveOutcome::TimedOut => pool.mark_hung_object(object_ptr),
+                    for candidate in chunk {
+                        match pool.resolve_on_slot(
+                            slot,
+                            candidate.key,
+                            candidate.handle,
+                            target_volumes.clone(),
+                        ) {
+                            ResolveOutcome::Resolved(path) => hits.push((
+                                candidate.pid,
+                                candidate.raw_handle,
+                                candidate.access,
+                                path,
+                            )),
+                            ResolveOutcome::Unrelated | ResolveOutcome::Unresolvable => {}
+                            ResolveOutcome::TimedOut => timed_out += 1,
                             ResolveOutcome::PoolExhausted => exhausted += 1,
                         }
                     }
-                    (local, exhausted)
-                }));
-            }
-            for jh in join_handles {
-                if let Ok((local, exhausted)) = jh.join() {
-                    results.extend(local);
-                    pool_exhausted_count += exhausted;
+                    (hits, timed_out, exhausted)
+                })
+            })
+            .collect();
+        for task in tasks {
+            match task.join() {
+                Ok((hits, timeouts, failures)) => {
+                    resolved_hits.extend(hits);
+                    timed_out += timeouts;
+                    exhausted += failures;
                 }
+                Err(_) => exhausted += 1,
             }
-        });
-        results
-    };
+        }
+    });
 
-    if pool_exhausted_count > 0 {
+    if exhausted > 0 {
+        let incomplete_count = timed_out + exhausted;
         return Err(UnholdError::System(format!(
-            "扫描不完整，{} 个磁盘句柄未能完成路径解析，请重试",
-            pool_exhausted_count
+            "扫描不完整，{incomplete_count} 个磁盘句柄未能完成路径解析，请重试"
         )));
     }
     for (pid, raw_val, granted_access, raw_path) in resolved_hits {
@@ -678,7 +717,7 @@ fn scan_handles_and_cwd(
         }
     }
 
-    Ok(())
+    Ok(timed_out)
 }
 
 fn classify_granted_access(granted_access: u32) -> AccessMode {
@@ -698,21 +737,41 @@ fn classify_granted_access(granted_access: u32) -> AccessMode {
 enum ResolveOutcome {
     Resolved(String),
     Unresolvable,
+    Unrelated,
     TimedOut,
     PoolExhausted,
 }
 
-struct ResolveTask {
-    raw_handle: usize,
-    reply: mpsc::SyncSender<Option<String>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandleKey {
+    Object(usize),
+    // 受限权限下系统可能隐藏内核地址。保守阻止这条记录被视为完整扫描，
+    // 即使源进程复用了句柄值，也不会据此授权释放。
+    ProcessHandle(u32, usize),
 }
 
-impl Drop for ResolveTask {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(HANDLE(self.raw_handle as *mut c_void));
+impl HandleKey {
+    fn new(object: usize, pid: u32, handle: usize) -> Self {
+        if object == 0 {
+            Self::ProcessHandle(pid, handle)
+        } else {
+            Self::Object(object)
         }
     }
+}
+
+struct DiskCandidate {
+    pid: u32,
+    raw_handle: usize,
+    access: u32,
+    key: HandleKey,
+    handle: DiskHandle,
+}
+
+struct ResolveTask {
+    handle: DiskHandle,
+    target_volumes: Arc<Vec<String>>,
+    reply: mpsc::SyncSender<ResolveOutcome>,
 }
 
 struct WorkerSlot {
@@ -720,94 +779,73 @@ struct WorkerSlot {
     worker: thread::JoinHandle<()>,
 }
 
+struct RetiredWorker {
+    key: HandleKey,
+    target_volumes: Arc<Vec<String>>,
+    worker: thread::JoinHandle<()>,
+}
+
 struct PathResolverPool {
     workers: Vec<Mutex<Option<WorkerSlot>>>,
-    next_rr: AtomicUsize,
-    retired: Mutex<Vec<thread::JoinHandle<()>>>,
+    retired: Mutex<Vec<RetiredWorker>>,
     max_retired: usize,
-    hung_objects: Mutex<HashSet<usize>>,
 }
 
 impl PathResolverPool {
+    fn new(slots: usize, max_retired: usize) -> Self {
+        Self {
+            workers: (0..slots).map(|_| Mutex::new(None)).collect(),
+            retired: Mutex::new(Vec::new()),
+            max_retired,
+        }
+    }
+
     fn global() -> &'static Self {
         static POOL: OnceLock<PathResolverPool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let mut workers = Vec::with_capacity(4);
-            for _ in 0..4 {
-                workers.push(Mutex::new(None));
-            }
-            PathResolverPool {
-                workers,
-                next_rr: AtomicUsize::new(0),
-                retired: Mutex::new(Vec::new()),
-                max_retired: MAX_HUNG_WORKER_REPLACEMENTS,
-                hung_objects: Mutex::new(HashSet::new()),
-            }
-        })
+        POOL.get_or_init(|| Self::new(RESOLVER_SLOTS, MAX_HUNG_WORKER_REPLACEMENTS))
     }
 
-    fn snapshot_hung_objects(&self) -> HashSet<usize> {
-        self.hung_objects
-            .lock()
-            .map(|set| set.clone())
-            .unwrap_or_default()
-    }
-
-    fn is_hung_object(&self, object_ptr: usize) -> bool {
-        object_ptr != 0
-            && self
-                .hung_objects
-                .lock()
-                .map(|set| set.contains(&object_ptr))
-                .unwrap_or(false)
-    }
-
-    fn mark_hung_object(&self, object_ptr: usize) {
-        if object_ptr == 0 {
-            return;
-        }
-        if let Ok(mut set) = self.hung_objects.lock() {
-            set.insert(object_ptr);
-        }
-    }
-
-    fn retain_live_hung_objects(&self, live: &HashSet<usize>) {
-        if let Ok(mut set) = self.hung_objects.lock() {
-            set.retain(|obj| live.contains(obj));
-        }
-    }
-
-    /// 接收已确认是 FILE_TYPE_DISK 的复制句柄所有权；超时 50ms 立即放弃并防死锁
-    fn resolve_disk_handle_path(&self, handle: HANDLE) -> ResolveOutcome {
-        let slot_idx = self.next_rr.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-        self.resolve_on_slot(slot_idx, handle)
-    }
-
-    fn resolve_on_slot(&self, slot_idx: usize, handle: HANDLE) -> ResolveOutcome {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let task = ResolveTask {
-            raw_handle: handle.0 as usize,
-            reply: reply_tx,
-        };
+    fn resolve_on_slot(
+        &self,
+        slot_idx: usize,
+        key: HandleKey,
+        handle: DiskHandle,
+        target_volumes: Arc<Vec<String>>,
+    ) -> ResolveOutcome {
         let Ok(mut guard) = self.workers[slot_idx % self.workers.len()].lock() else {
             return ResolveOutcome::PoolExhausted;
         };
-
-        if guard.is_none() {
+        {
             let Ok(mut retired) = self.retired.lock() else {
                 return ResolveOutcome::PoolExhausted;
             };
-            retired.retain(|worker| !worker.is_finished());
-            if retired.len() >= self.max_retired {
-                return ResolveOutcome::PoolExhausted;
+            // 缓存只覆盖仍在执行的查询。结束后立即允许重试，避免永久黑名单及对象地址复用。
+            retired.retain(|entry| !entry.worker.is_finished());
+            // 其他卷的扫描仍需用当前句柄确认卷归属，不能继承之前的超时判定。
+            if retired
+                .iter()
+                .any(|entry| entry.key == key && entry.target_volumes == target_volumes)
+            {
+                return ResolveOutcome::TimedOut;
             }
-            *guard = spawn_resolver_worker(slot_idx)
-                .map_err(|err| warn!("无法创建路径解析线程，{err}"))
-                .ok();
+            if guard.is_none() {
+                if retired.len() >= self.max_retired {
+                    return ResolveOutcome::PoolExhausted;
+                }
+                *guard = spawn_resolver_worker(slot_idx)
+                    .map_err(|err| warn!("无法创建路径解析线程，{err}"))
+                    .ok();
+            }
         }
 
         let Some(slot) = guard.as_ref() else {
             return ResolveOutcome::PoolExhausted;
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let task = ResolveTask {
+            handle,
+            target_volumes: target_volumes.clone(),
+            reply: reply_tx,
         };
         if slot.tx.send(task).is_err() {
             *guard = None;
@@ -815,14 +853,17 @@ impl PathResolverPool {
         }
 
         match reply_rx.recv_timeout(Duration::from_millis(HANDLE_RESOLVE_TIMEOUT_MS)) {
-            Ok(Some(path)) => ResolveOutcome::Resolved(path),
-            Ok(None) => ResolveOutcome::Unresolvable,
+            Ok(outcome) => outcome,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                debug!("句柄路径查询超过 {HANDLE_RESOLVE_TIMEOUT_MS}ms，已跳过并记录以防止重复阻塞");
+                debug!("句柄路径查询超过 {HANDLE_RESOLVE_TIMEOUT_MS}ms，等待工作线程结束后重试");
                 if let Some(slot) = guard.take()
                     && let Ok(mut retired) = self.retired.lock()
                 {
-                    retired.push(slot.worker);
+                    retired.push(RetiredWorker {
+                        key,
+                        target_volumes,
+                        worker: slot.worker,
+                    });
                 }
                 ResolveOutcome::TimedOut
             }
@@ -841,16 +882,73 @@ fn spawn_resolver_worker(id: usize) -> std::io::Result<WorkerSlot> {
         .stack_size(256 * 1024)
         .spawn(move || {
             while let Ok(task) = rx.recv() {
-                let handle = HANDLE(task.raw_handle as *mut c_void);
-                let resolved = query_handle_path_blocking(handle);
+                let handle = HANDLE(task.handle.as_raw_handle());
+                let resolved = resolve_handle_for_volumes(
+                    handle,
+                    &task.target_volumes,
+                    query_handle_volume,
+                    query_handle_path_blocking,
+                );
                 let _ = task.reply.send(resolved);
             }
         })?;
     Ok(WorkerSlot { tx, worker })
 }
 
+fn resolve_handle_for_volumes(
+    handle: HANDLE,
+    target_volumes: &[String],
+    query_volume: impl FnOnce(HANDLE) -> Option<String>,
+    query_path: impl FnOnce(HANDLE) -> Option<String>,
+) -> ResolveOutcome {
+    // 先读取所属卷，避免对其他卷的目录监视、云盘或驱动句柄发起名称查询。
+    // 旧系统或驱动不支持卷查询时保留完整路径查询，不能把查询失败当作无关句柄。
+    if !target_volumes.is_empty()
+        && let Some(volume) = query_volume(handle)
+        && !target_volumes
+            .iter()
+            .any(|target| target.eq_ignore_ascii_case(&volume))
+    {
+        return ResolveOutcome::Unrelated;
+    }
+    query_path(handle).map_or(ResolveOutcome::Unresolvable, ResolveOutcome::Resolved)
+}
+
+fn query_handle_volume(handle: HANDLE) -> Option<String> {
+    // FileVolumeNameInformation 查询卷设备名，无需解析文件名称。该调用也在超时保护内。
+    let mut buf = [0u32; 512];
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &mut iosb,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            FileVolumeNameInformation,
+        )
+    };
+    if status.0 != 0 {
+        return None;
+    }
+    decode_volume_name(&buf, iosb.Information)
+}
+
+fn decode_volume_name(buf: &[u32], returned: usize) -> Option<String> {
+    if returned < std::mem::size_of::<u32>() || returned > std::mem::size_of_val(buf) {
+        return None;
+    }
+    let byte_len = *buf.first()? as usize;
+    let capacity = returned - std::mem::size_of::<u32>();
+    if byte_len == 0 || !byte_len.is_multiple_of(2) || byte_len > capacity {
+        return None;
+    }
+    let name =
+        unsafe { std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<u16>(), byte_len / 2) };
+    String::from_utf16(name).ok()
+}
+
 fn query_handle_path_blocking(handle: HANDLE) -> Option<String> {
-    // 优先使用 NtQueryObject(ObjectNameInformation)：直接读取内核对象名，比 GetFinalPathNameByHandleW 快 10x+ 且不触发云盘/杀软重解析
+    // 优先查询对象名称，失败时再使用 Win32 路径查询。两者均可能阻塞，必须留在工作线程内。
     // 使用 [u64; 256] 确保 8 字节对齐（2048 字节缓冲）
     let mut obj_buf = [0u64; 256];
     let buf_bytes = std::mem::size_of_val(&obj_buf);
@@ -1194,86 +1292,244 @@ fn read_token_user_buf(token: HANDLE) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
-    use std::os::windows::io::IntoRawHandle;
+
+    fn new_handle() -> DiskHandle {
+        std::fs::File::open(std::env::current_exe().unwrap())
+            .unwrap()
+            .into()
+    }
 
     #[test]
-    fn timed_out_workers_return_capacity_when_finished() {
-        let pool = PathResolverPool {
-            workers: vec![Mutex::new(None)],
-            next_rr: AtomicUsize::new(0),
-            retired: Mutex::new(Vec::new()),
-            max_retired: 4,
-            hung_objects: Mutex::new(HashSet::new()),
-        };
-        let new_handle = || {
-            HANDLE(
-                std::fs::File::open(std::env::current_exe().unwrap())
-                    .unwrap()
-                    .into_raw_handle(),
-            )
-        };
-        let mut resume = Vec::new();
-        for _ in 0..pool.max_retired {
-            let (tx, rx) = mpsc::sync_channel::<ResolveTask>(1);
-            let (signal, wait) = mpsc::channel();
-            let worker = thread::spawn(move || {
-                let task = rx.recv().unwrap();
-                let _ = wait.recv();
-                drop(task);
-            });
-            *pool.workers[0].lock().unwrap() = Some(WorkerSlot { tx, worker });
-            resume.push(signal);
+    #[ignore = "通过 UNHOLD_TEST_DRIVE 指定已插入的可移动盘，按 GUI 刷新间隔连续只读扫描"]
+    fn repeated_device_scans() {
+        let id = std::env::var("UNHOLD_TEST_DRIVE").expect("请设置 UNHOLD_TEST_DRIVE，例如 E:");
+        let dev = crate::windows::device::list_removable_devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id.eq_ignore_ascii_case(&id))
+            .expect("未找到指定的可移动盘");
+        let target = LockTarget::Device(dev);
+        // 先扫描另一个目标，覆盖路径查询超时后切换到可移动设备的情形。
+        let first = scan_target(&LockTarget::Directory(std::env::temp_dir())).unwrap();
+        if let Some(reason) = &first.probe_error {
+            eprintln!("临时目录预扫描，{reason}");
+            assert!(crate::require_idle(first).is_err());
+        }
+        let baseline = PathResolverPool::global().retired.lock().unwrap().len();
+        let mut failures = 0;
+        let mut peak = 0;
+        for round in 1..=120 {
+            let start = Instant::now();
+            match scan_target(&target) {
+                Ok(scan) if scan.probe_error.is_some() => {
+                    failures += 1;
+                    eprintln!("第 {round} 轮不完整，{}", scan.probe_error.unwrap());
+                }
+                Ok(scan) if round == 1 || round % 10 == 0 => {
+                    let handles: usize = scan.entries.iter().map(|e| e.raw_handles.len()).sum();
+                    eprintln!(
+                        "第 {round} 轮，{} ms，{} 个进程，{handles} 个句柄，{} 个进程不可访问",
+                        scan.scan_duration_ms,
+                        scan.entries.len(),
+                        scan.inaccessible_process_count
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    failures += 1;
+                    eprintln!("第 {round} 轮失败，{err}");
+                }
+            }
+            let blocked = PathResolverPool::global()
+                .retired
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|w| !w.worker.is_finished())
+                .count();
+            peak = peak.max(blocked);
+            if round < 120 {
+                thread::sleep(Duration::from_millis(1500).saturating_sub(start.elapsed()));
+            }
+        }
+        eprintln!(
+            "失败 {failures} 轮，预扫描遗留 {baseline} 个线程，扫描结束时仍阻塞的线程峰值为 {peak}"
+        );
+        assert_eq!(failures, 0);
+        assert!(peak <= baseline);
+    }
+
+    #[test]
+    fn only_confirmed_other_volumes_skip_path_query() {
+        let targets = [r"\Device\HarddiskVolume1".to_string()];
+        let handle = HANDLE::default();
+        assert_eq!(
+            resolve_handle_for_volumes(
+                handle,
+                &targets,
+                |_| Some(r"\Device\HarddiskVolume10".into()),
+                |_| panic!("其他卷不应查询路径")
+            ),
+            ResolveOutcome::Unrelated,
+        );
+        for volume in [None, Some(r"\device\harddiskvolume1".into())] {
             assert_eq!(
-                pool.resolve_disk_handle_path(new_handle()),
-                ResolveOutcome::TimedOut
+                resolve_handle_for_volumes(handle, &targets, |_| volume, |_| Some("path".into())),
+                ResolveOutcome::Resolved("path".into())
             );
         }
         assert_eq!(
-            pool.resolve_disk_handle_path(new_handle()),
+            resolve_handle_for_volumes(
+                handle,
+                &[],
+                |_| panic!("没有卷映射时不应查询卷名"),
+                |_| Some("path".into())
+            ),
+            ResolveOutcome::Resolved("path".into())
+        );
+    }
+
+    #[test]
+    fn uncertain_volume_mapping_disables_filter_for_all_targets() {
+        let map = vec![
+            (r"\Device\HarddiskVolume1".to_string(), "E:".to_string()),
+            (r"\??\E:\dir".to_string(), "S:".to_string()),
+            (r"\Device\Mup\server".to_string(), "Z:".to_string()),
+        ];
+        let targets = ["e:".to_string(), "e:\\dir".to_string()];
+        assert_eq!(
+            build_target_volumes(&targets, &map, |_| Some("E:\\".to_string())),
+            [map[0].0.clone()]
+        );
+        for root in [
+            None,
+            Some(r"E:\mount\"),
+            Some(r"\\server\share"),
+            Some("S:\\"),
+            Some("Z:\\"),
+        ] {
+            let volumes = build_target_volumes(&targets, &map, |prefix| {
+                if prefix == "e:" {
+                    Some("e:\\".into())
+                } else {
+                    root.map(String::from)
+                }
+            });
+            assert!(volumes.is_empty());
+        }
+    }
+
+    #[test]
+    fn volume_name_rejects_truncated_and_invalid_utf16() {
+        assert_eq!(
+            decode_volume_name(&[4, 0x0042_0041], 8).as_deref(),
+            Some("AB")
+        );
+        for (len, returned) in [(0, 8), (1, 8), (6, 8), (2, 3), (4, 7), (4, 9)] {
+            assert_eq!(decode_volume_name(&[len, 0x0042_0041], returned), None);
+        }
+        assert_eq!(decode_volume_name(&[2, 0xd800], 6), None);
+        assert_eq!(decode_volume_name(&[], 0), None);
+    }
+
+    fn block_worker(pool: &PathResolverPool) -> mpsc::Sender<()> {
+        let (tx, rx) = mpsc::sync_channel::<ResolveTask>(1);
+        let (signal, wait) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let task = rx.recv().unwrap();
+            let _ = wait.recv();
+            drop(task);
+        });
+        *pool.workers[0].lock().unwrap() = Some(WorkerSlot { tx, worker });
+        signal
+    }
+
+    #[test]
+    fn timed_out_workers_return_capacity_when_finished() {
+        let pool = PathResolverPool::new(1, 1);
+        let signal = block_worker(&pool);
+        let key = HandleKey::new(0x1111, 20, 42);
+        assert_eq!(
+            pool.resolve_on_slot(0, key, new_handle(), Arc::default()),
+            ResolveOutcome::TimedOut
+        );
+        assert_eq!(
+            pool.resolve_on_slot(
+                0,
+                HandleKey::new(0x2222, 20, 42),
+                new_handle(),
+                Arc::default()
+            ),
             ResolveOutcome::PoolExhausted
         );
-        for signal in resume {
-            signal.send(()).unwrap();
-        }
+        signal.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while pool
-            .retired
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|h| !h.is_finished())
-        {
+        while !pool.retired.lock().unwrap()[0].worker.is_finished() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
         assert!(matches!(
-            pool.resolve_disk_handle_path(new_handle()),
+            pool.resolve_on_slot(0, key, new_handle(), Arc::default()),
             ResolveOutcome::Resolved(_)
         ));
         assert!(pool.retired.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn hung_objects_cache_tracks_and_evicts_closed_objects() {
-        let pool = PathResolverPool {
-            workers: vec![Mutex::new(None)],
-            next_rr: AtomicUsize::new(0),
-            retired: Mutex::new(Vec::new()),
-            max_retired: 4,
-            hung_objects: Mutex::new(HashSet::new()),
-        };
-        pool.mark_hung_object(0);
-        pool.mark_hung_object(0x1111);
-        pool.mark_hung_object(0x2222);
-        let snap = pool.snapshot_hung_objects();
-        assert!(!snap.contains(&0));
-        assert!(snap.contains(&0x1111));
-        assert!(snap.contains(&0x2222));
+    fn repeated_blocked_handles_do_not_consume_more_workers() {
+        for object in [0, 0x1111] {
+            let pool = PathResolverPool::new(2, 2);
+            let signal = block_worker(&pool);
+            let key = HandleKey::new(object, 20, 42);
+            assert_eq!(
+                pool.resolve_on_slot(0, key, new_handle(), Arc::default()),
+                ResolveOutcome::TimedOut
+            );
+            let duplicate = if object == 0 {
+                key
+            } else {
+                HandleKey::new(object, 25, 46)
+            };
+            for _ in 0..100 {
+                assert_eq!(
+                    pool.resolve_on_slot(1, duplicate, new_handle(), Arc::default()),
+                    ResolveOutcome::TimedOut
+                );
+            }
+            assert_eq!(pool.retired.lock().unwrap().len(), 1);
+            assert!(pool.workers[1].lock().unwrap().is_none());
+            // 切换卷时必须重新判断当前句柄，不能沿用之前的超时结果。
+            let other_volume = Arc::new(vec![r"\Device\UnholdTestVolume".to_string()]);
+            assert!(matches!(
+                pool.resolve_on_slot(1, duplicate, new_handle(), other_volume),
+                ResolveOutcome::Unrelated | ResolveOutcome::Resolved(_)
+            ));
+            assert!(matches!(
+                pool.resolve_on_slot(1, HandleKey::new(0, 21, 42), new_handle(), Arc::default()),
+                ResolveOutcome::Resolved(_)
+            ));
+            signal.send(()).unwrap();
+        }
+    }
 
-        let live: HashSet<usize> = [0x2222, 0x3333].into_iter().collect();
-        pool.retain_live_hung_objects(&live);
-        let snap_after = pool.snapshot_hung_objects();
-        assert!(!snap_after.contains(&0x1111));
-        assert!(snap_after.contains(&0x2222));
+    #[test]
+    fn failed_submission_drops_task_and_replaces_worker() {
+        let pool = PathResolverPool::new(1, 1);
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        *pool.workers[0].lock().unwrap() = Some(WorkerSlot {
+            tx,
+            worker: thread::spawn(|| {}),
+        });
+        let targets = Arc::new(Vec::new());
+        assert_eq!(
+            pool.resolve_on_slot(0, HandleKey::Object(1), new_handle(), targets.clone()),
+            ResolveOutcome::PoolExhausted
+        );
+        assert_eq!(Arc::strong_count(&targets), 1);
+        assert!(matches!(
+            pool.resolve_on_slot(0, HandleKey::Object(1), new_handle(), targets),
+            ResolveOutcome::Resolved(_)
+        ));
     }
 }

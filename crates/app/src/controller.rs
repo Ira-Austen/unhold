@@ -929,8 +929,8 @@ impl AppController {
             }
             if !silent {
                 ui.set_toast_visible(false);
-                ui.set_toast_is_error(false);
-                ui.set_toast_text("扫描完成".into());
+                ui.set_toast_is_error(scan.probe_error.is_some());
+                ui.set_toast_text(scan.probe_error.as_deref().unwrap_or("扫描完成").into());
                 ui.set_toast_visible(true);
             }
         });
@@ -1090,8 +1090,11 @@ fn format_ui_scan_summary(scan: &ScanResult) -> String {
     } else {
         "未发现占用进程".into()
     };
-    if scan.probe_error.is_some() {
-        format!("{holders} · 设备写入状态未知")
+    if let Some(reason) = &scan.probe_error {
+        if scan.entries.is_empty() {
+            return format!("写入状态未知 · {reason}");
+        }
+        format!("{holders} · 写入状态未知 · {reason}")
     } else if scan.device_write_bps > 0 {
         format!(
             "{holders} · 正在写入 {}",
@@ -1205,9 +1208,11 @@ mod tests {
             "在可访问的进程中未发现占用 · 在途 I/O 1"
         );
         scan.probe_error = Some("计数器不可用".into());
+        assert_eq!(format_ui_scan_summary(&scan), "写入状态未知 · 计数器不可用");
+        scan.probe_error = Some("扫描不完整，2 个磁盘句柄查询超时".into());
         assert_eq!(
             format_ui_scan_summary(&scan),
-            "在可访问的进程中未发现占用 · 设备写入状态未知"
+            "写入状态未知 · 扫描不完整，2 个磁盘句柄查询超时"
         );
     }
 

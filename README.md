@@ -14,7 +14,7 @@
 - **强制刷盘 + 硬件安全弹出/断电**：
   - Windows：`FlushFileBuffers` → `FSCTL_LOCK_VOLUME` → `FSCTL_DISMOUNT_VOLUME` → 光驱 `IOCTL_STORAGE_EJECT_MEDIA` / USB `CM_Request_Device_EjectW`。
   - Linux 通过 `syncfs` 刷盘，调用 UDisks2 卸载分区，并按设备能力弹仓或断电。实际权限取决于系统策略。卸载中断、弹仓或断电失败时会尝试重新挂载本次已卸载的分区。
-- **防死锁扫描**：Windows 整盘扫描结合 Restart Manager 与 `NtQuerySystemInformation(64)`，动态探测 `File` 对象索引、过滤 `FILE_TYPE_DISK`，并由独立工作线程池施加 50ms 单句柄超时，彻底规避阻塞命名管道死锁。
+- **Windows 防死锁扫描**会排除管道和字符设备，跳过已确认属于其他卷的句柄。单个磁盘句柄查询超时（50 ms）时保留已确认的占用，在 `probe_error` 中说明扫描不完整，并阻止依赖该结果的释放和删除。
 - **极低占用绿色便携**：Slint 纯 CPU 软渲染（支持系统自带中文字体），零显卡驱动依赖；窗口隐藏即休眠回系统托盘，热插拔纯事件驱动零轮询。
 
 ## 工作区结构

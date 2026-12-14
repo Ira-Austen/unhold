@@ -32,6 +32,7 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Wdk_System_SystemInformation",
     "Wdk_System_Threading",
 ] }

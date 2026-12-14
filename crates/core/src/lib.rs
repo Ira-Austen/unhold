@@ -85,14 +85,19 @@ pub fn scan_with_activity<E: LockScanner + IoActivityProbe>(
             } else {
                 0
             };
-            if scan.device_write_bps == 0 && scan.in_flight_io == 0 {
+            if scan.probe_error.is_none() && scan.device_write_bps == 0 && scan.in_flight_io == 0 {
                 // 进程计数器还包含系统盘写入，只有明确的空闲样本可以消除噪声。
                 for e in &mut scan.entries {
                     e.write_bytes_per_sec = 0;
                 }
             }
         }
-        Err(err) => scan.probe_error = Some(err.to_string()),
+        Err(err) => {
+            scan.probe_error = Some(match scan.probe_error {
+                Some(reason) => format!("{reason}。{err}"),
+                None => err.to_string(),
+            });
+        }
     }
     for e in &mut scan.entries {
         e.risk = risk::assess_entry_risk(
