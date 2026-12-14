@@ -28,13 +28,14 @@ export component DangerDialog inherits Rectangle {
         TouchArea { }
 
         Rectangle {
-            width: 456px;
+            width: min(parent.width - 48px, 500px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Theme.surface;
             border-radius: 12px;
             border-width: 1.5px;
             border-color: is-info-mode ? Theme.accent : Theme.danger-fg;
+            clip: true;
 
             VerticalLayout {
                 padding: 18px;
@@ -43,6 +44,7 @@ export component DangerDialog inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     Rectangle {
+                        horizontal-stretch: 0;
                         width: 24px;
                         height: 24px;
                         border-radius: 12px;
@@ -62,14 +64,44 @@ export component DangerDialog inherits Rectangle {
                         font-size: 15px;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        overflow: elide;
                     }
                 }
 
-                Text {
-                    text: root.detail;
-                    color: Theme.text-primary;
-                    font-size: 13px;
-                    wrap: word-wrap;
+                Rectangle {
+                    height: min(detail-text.preferred-height, 260px);
+                    clip: true;
+
+                    detail-flick := Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: parent.width - 8px;
+                        content-height: detail-text.preferred-height;
+
+                        detail-text := Text {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width - 8px;
+                            text: root.detail;
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if detail-flick.content-height > detail-flick.height : Rectangle {
+                        x: parent.width - 4px;
+                        y: (-detail-flick.content-y / max(1px, detail-flick.content-height)) * parent.height;
+                        width: 4px;
+                        height: max(24px, (detail-flick.height / max(1px, detail-flick.content-height)) * parent.height);
+                        border-radius: 2px;
+                        background: Theme.scrollbar-thumb;
+                        opacity: 0.65;
+                    }
                 }
 
                 HorizontalLayout {

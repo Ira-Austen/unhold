@@ -14,6 +14,7 @@ export component DeviceCard inherits Rectangle {
     border-radius: 10px;
     border-width: selected || device.is-writing ? 1.5px : 1px;
     border-color: device.is-writing ? Theme.danger-fg : (selected ? Theme.accent : Theme.border);
+    clip: true;
 
     VerticalLayout {
         padding: 13px;
@@ -21,13 +22,14 @@ export component DeviceCard inherits Rectangle {
 
         HorizontalLayout {
             spacing: 12px;
-            alignment: space-between;
 
             HorizontalLayout {
                 spacing: 10px;
                 horizontal-stretch: 1;
+                min-width: 0px;
 
                 Rectangle {
+                    horizontal-stretch: 0;
                     width: 58px;
                     height: 40px;
                     border-radius: 8px;
@@ -45,19 +47,25 @@ export component DeviceCard inherits Rectangle {
                 VerticalLayout {
                     spacing: 4px;
                     horizontal-stretch: 1;
+                    min-width: 0px;
 
                     HorizontalLayout {
                         spacing: 8px;
+                        min-width: 0px;
+
                         Text {
                             text: device.display-name;
                             color: Theme.text-primary;
                             font-size: 14px;
                             font-weight: 700;
                             overflow: elide;
+                            min-width: 0px;
+                            horizontal-stretch: 0;
                             vertical-alignment: center;
                         }
 
                         Rectangle {
+                            horizontal-stretch: 0;
                             height: 20px;
                             border-radius: 10px;
                             background: !device.probe-known ? Theme.caution-bg : device.is-writing ? Theme.danger-bg : Theme.safe-bg;
@@ -82,6 +90,11 @@ export component DeviceCard inherits Rectangle {
                                 }
                             }
                         }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                        }
                     }
 
                     Text {
@@ -89,32 +102,38 @@ export component DeviceCard inherits Rectangle {
                         color: Theme.text-secondary;
                         font-size: 12px;
                         overflow: elide;
+                        min-width: 0px;
                     }
                 }
             }
 
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: end;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
 
-                if device.can-repair : ActionButton {
-                    label: "扫描修复";
-                    subtle: true;
-                    enabled: !device.busy;
-                    clicked => { root.repair-clicked(device.id, device.display-name); }
-                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
 
-                ActionButton {
-                    label: "查看占用";
-                    enabled: !device.busy;
-                    clicked => { root.inspect-clicked(device.id); }
-                }
+                    if device.can-repair : ActionButton {
+                        label: "扫描修复";
+                        subtle: true;
+                        enabled: !device.busy;
+                        clicked => { root.repair-clicked(device.id, device.display-name); }
+                    }
 
-                ActionButton {
-                    label: device.busy ? device.busy-label : "安全弹出";
-                    primary: true;
-                    enabled: !device.busy;
-                    clicked => { root.eject-clicked(device.id); }
+                    ActionButton {
+                        label: "查看占用";
+                        enabled: !device.busy;
+                        clicked => { root.inspect-clicked(device.id); }
+                    }
+
+                    ActionButton {
+                        label: device.busy ? device.busy-label : "安全弹出";
+                        primary: true;
+                        enabled: !device.busy;
+                        clicked => { root.eject-clicked(device.id); }
+                    }
                 }
             }
         }

@@ -9,6 +9,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> enabled: true;
     callback clicked();
 
+    horizontal-stretch: 0;
     height: 30px;
     border-radius: 7px;
     border-width: primary || danger || subtle ? 0px : 1px;
@@ -45,6 +46,7 @@ export component ToggleSwitch inherits Rectangle {
     in-out property <bool> checked: false;
     callback toggled(bool);
 
+    horizontal-stretch: 0;
     width: 42px;
     height: 24px;
     border-radius: 12px;
@@ -77,6 +79,7 @@ export component StyledInput inherits Rectangle {
     callback accepted();
     callback edited();
 
+    min-width: 0px;
     height: 34px;
     border-radius: 7px;
     background: Theme.input-bg;
@@ -149,6 +152,7 @@ export component StyledSelect inherits Rectangle {
     in property <bool> open-upward: false;
     callback selected(int);
 
+    horizontal-stretch: 0;
     width: 124px;
     height: 32px;
     border-radius: 7px;

@@ -23,7 +23,6 @@ export component LockTable inherits Rectangle {
         spacing: 8px;
 
         HorizontalLayout {
-            alignment: space-between;
             spacing: 8px;
 
             Text {
@@ -32,6 +31,7 @@ export component LockTable inherits Rectangle {
                 font-size: 13px;
                 vertical-alignment: center;
                 overflow: elide;
+                min-width: 0px;
                 horizontal-stretch: 1;
             }
 
@@ -73,7 +73,7 @@ export component LockTable inherits Rectangle {
                 content-height: list-col.preferred-height;
 
                 list-col := VerticalLayout {
-                    width: parent.width;
+                    width: flick.content-width;
                     spacing: 6px;
 
                     for row in rows : Rectangle {
@@ -81,21 +81,24 @@ export component LockTable inherits Rectangle {
                         background: Theme.surface-alt;
                         border-width: 1px;
                         border-color: row.risk-level == 2 ? Theme.danger-fg : Theme.border;
+                        clip: true;
 
                         HorizontalLayout {
                             padding: 9px;
-                            padding-left: 10px + min(row.depth, 4) * 14px;
-                            spacing: 8px;
-                            alignment: space-between;
+                            padding-left: 10px + min(row.depth, 3) * 12px;
+                            spacing: 10px;
 
                             VerticalLayout {
                                 spacing: 4px;
                                 horizontal-stretch: 1;
+                                min-width: 0px;
 
                                 HorizontalLayout {
                                     spacing: 6px;
+                                    min-width: 0px;
 
                                     Rectangle {
+                                        horizontal-stretch: 0;
                                         height: 20px;
                                         border-radius: 4px;
                                         background: row.risk-level == 2 ? Theme.danger-bg
@@ -120,6 +123,10 @@ export component LockTable inherits Rectangle {
                                         font-size: 13px;
                                         font-weight: 700;
                                         vertical-alignment: center;
+                                        overflow: elide;
+                                        min-width: 40px;
+                                        max-width: 240px;
+                                        horizontal-stretch: 0;
                                     }
 
                                     Text {
@@ -129,6 +136,8 @@ export component LockTable inherits Rectangle {
                                         font-size: 12px;
                                         vertical-alignment: center;
                                         overflow: elide;
+                                        min-width: 0px;
+                                        horizontal-stretch: 1;
                                     }
                                 }
 
@@ -137,37 +146,43 @@ export component LockTable inherits Rectangle {
                                     color: Theme.text-muted;
                                     font-size: 12px;
                                     overflow: elide;
+                                    min-width: 0px;
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 6px;
-                                alignment: end;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
 
-                                if row.is-explorer : ActionButton {
-                                    label: "关闭窗口";
-                                    primary: true;
-                                    enabled: row.can-release && row.risk-level < 2;
-                                    clicked => { root.release-window(row.pid, row.batch); }
-                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: end;
 
-                                if !row.is-explorer && !row.is-critical : ActionButton {
-                                    label: "优雅退出";
-                                    enabled: row.can-release && row.risk-level < 2;
-                                    clicked => { root.release-graceful(row.pid, row.batch); }
-                                }
+                                    if row.is-explorer : ActionButton {
+                                        label: "关闭窗口";
+                                        primary: true;
+                                        enabled: row.can-release && row.risk-level < 2;
+                                        clicked => { root.release-window(row.pid, row.batch); }
+                                    }
 
-                                if row.has-handles && row.risk-level == 0 : ActionButton {
-                                    label: "断开句柄";
-                                    enabled: row.can-release && row.risk-level < 2;
-                                    clicked => { root.release-handle(row.pid, row.batch); }
-                                }
+                                    if !row.is-explorer && !row.is-critical : ActionButton {
+                                        label: "优雅退出";
+                                        enabled: row.can-release && row.risk-level < 2;
+                                        clicked => { root.release-graceful(row.pid, row.batch); }
+                                    }
 
-                                if !row.is-critical : ActionButton {
-                                    label: "强杀";
-                                    danger: true;
-                                    enabled: row.can-release && row.risk-level < 2;
-                                    clicked => { root.release-kill-request(row.pid, row.name, row.risk-level, row.batch); }
+                                    if row.has-handles && row.risk-level == 0 : ActionButton {
+                                        label: "断开句柄";
+                                        enabled: row.can-release && row.risk-level < 2;
+                                        clicked => { root.release-handle(row.pid, row.batch); }
+                                    }
+
+                                    if !row.is-critical : ActionButton {
+                                        label: "强杀";
+                                        danger: true;
+                                        enabled: row.can-release && row.risk-level < 2;
+                                        clicked => { root.release-kill-request(row.pid, row.name, row.risk-level, row.batch); }
+                                    }
                                 }
                             }
                         }

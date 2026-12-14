@@ -10,12 +10,12 @@ export { Theme, DeviceItem, LockRow }
 component SettingRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> subtitle: "";
-    alignment: space-between;
     spacing: 12px;
 
     VerticalLayout {
         spacing: 2px;
         horizontal-stretch: 1;
+        min-width: 0px;
         alignment: center;
         Text {
             text: root.title;
@@ -39,10 +39,10 @@ export component AppWindow inherits Window {
     icon: @image-url("../assets/icon.svg");
     in-out property <string> ui-font-family: "";
     default-font-family: root.ui-font-family;
-    preferred-width: 720px;
-    preferred-height: 520px;
-    min-width: 660px;
-    min-height: 490px;
+    preferred-width: 800px;
+    preferred-height: 540px;
+    min-width: 720px;
+    min-height: 500px;
     background: Theme.bg;
 
     // 视图与权限状态
@@ -280,7 +280,7 @@ export component AppWindow inherits Window {
                     content-height: dev-col.preferred-height;
 
                     dev-col := VerticalLayout {
-                        width: parent.width;
+                        width: dev-flick.content-width;
                         spacing: 8px;
                         for dev in devices : DeviceCard {
                             device: dev;
@@ -314,16 +314,21 @@ export component AppWindow inherits Window {
                 spacing: 8px;
 
                 HorizontalLayout {
-                    alignment: space-between;
+                    spacing: 10px;
                     Text {
                         text: "占用进程 · " + root.selected-device-label;
                         color: Theme.text-primary;
                         font-size: 14px;
                         font-weight: 700;
                         vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        overflow: elide;
                     }
                     HorizontalLayout {
+                        horizontal-stretch: 0;
                         spacing: 6px;
+                        alignment: end;
                         ActionButton {
                             label: "重新安全弹出";
                             primary: true;
@@ -611,7 +616,7 @@ export component AppWindow inherits Window {
             Rectangle { vertical-stretch: 1; }
 
             Text {
-                text: "unhold v0.2.0 · GNU GPLv3";
+                text: "unhold v0.2.1 · GNU GPLv3";
                 color: Theme.text-muted;
                 font-size: 12px;
                 horizontal-alignment: center;
@@ -626,9 +631,14 @@ export component AppWindow inherits Window {
         height: 34px;
         width: min(parent.width - 48px, toast-label.preferred-width + 32px);
         border-radius: 17px;
+        clip: true;
         background: toast-is-error ? Theme.danger-solid : Theme.toast-bg;
 
         toast-label := Text {
+            x: 16px;
+            y: 0px;
+            width: parent.width - 32px;
+            height: parent.height;
             text: root.toast-text;
             color: Theme.toast-fg;
             font-size: 13px;

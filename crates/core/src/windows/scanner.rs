@@ -53,7 +53,7 @@ const STATUS_ACCESS_DENIED_RAW: i32 = 0xC000_0022_u32 as i32;
 const GENERIC_WRITE_MASK: u32 = 0x4000_0000;
 const MAX_LOCKED_PATHS_PER_ENTRY: usize = 16;
 const HANDLE_RESOLVE_TIMEOUT_MS: u64 = 50;
-const MAX_HUNG_WORKER_REPLACEMENTS: usize = 16;
+const MAX_HUNG_WORKER_REPLACEMENTS: usize = 64;
 
 /// 严格采用原生字长 (`usize`)，确保 64 位 (x86_64) 与 32 位 (i686) 结构体布局完全正确
 #[repr(C)]
@@ -489,11 +489,18 @@ fn scan_handles_and_cwd(
     let buf = query_system_handles_raw()?;
     let self_pid = unsafe { GetCurrentProcessId() };
 
+    let pool = PathResolverPool::global();
+
     // 按 PID 分组仅属于 File 类型的句柄，减少 OpenProcess 调用次数
-    let mut handles_by_pid: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+    let mut handles_by_pid: HashMap<u32, Vec<(usize, u32, usize)>> = HashMap::new();
+    let mut live_file_objects: HashSet<usize> = HashSet::new();
     for entry in iter_system_handles(&buf) {
         if entry.object_type_index != file_type_idx {
             continue;
+        }
+        let object_ptr = entry.object as usize;
+        if only_pids.is_none() && object_ptr != 0 {
+            live_file_objects.insert(object_ptr);
         }
         let pid = entry.unique_process_id as u32;
         if pid <= 4 || pid == self_pid {
@@ -507,14 +514,17 @@ fn scan_handles_and_cwd(
         handles_by_pid
             .entry(pid)
             .or_default()
-            .push((entry.handle_value, entry.granted_access));
+            .push((entry.handle_value, entry.granted_access, object_ptr));
     }
 
+    if only_pids.is_none() {
+        pool.retain_live_hung_objects(&live_file_objects);
+    }
+    let known_hung = pool.snapshot_hung_objects();
     let current_proc = unsafe { GetCurrentProcess() };
-    let pool = PathResolverPool::global();
 
-    // 收集所有待解析的 (pid, raw_val, granted_access, dup_handle) 并通过 4 线程并行解析
-    let mut disk_handles: Vec<(u32, usize, u32, usize)> = Vec::new();
+    // 收集所有待解析的 (pid, raw_val, granted_access, dup_handle, object_ptr) 并通过 4 线程并行解析
+    let mut disk_handles: Vec<(u32, usize, u32, usize, usize)> = Vec::new();
     for (pid, handles) in handles_by_pid {
         let Some(src_proc) = unsafe {
             OpenProcess(
@@ -529,7 +539,10 @@ fn scan_handles_and_cwd(
             continue;
         };
 
-        for (raw_val, granted_access) in handles {
+        for (raw_val, granted_access, object_ptr) in handles {
+            if object_ptr != 0 && known_hung.contains(&object_ptr) {
+                continue;
+            }
             let mut dup = HANDLE::default();
             let dup_ok = unsafe {
                 DuplicateHandle(
@@ -555,20 +568,29 @@ fn scan_handles_and_cwd(
                 continue;
             }
 
-            disk_handles.push((pid, raw_val, granted_access, dup.0 as usize));
+            disk_handles.push((pid, raw_val, granted_access, dup.0 as usize, object_ptr));
         }
     }
 
     // 铁律 3：按工作槽数并发提交给固定工作线程池，单句柄 50ms 防死锁超时
-    let expected = disk_handles.len();
+    let mut pool_exhausted_count = 0usize;
     let resolved_hits: Vec<(u32, usize, u32, String)> = if disk_handles.len() <= 32 {
-        disk_handles
-            .into_iter()
-            .filter_map(|(pid, raw_val, access, dup_raw)| {
-                let path = pool.resolve_disk_handle_path(HANDLE(dup_raw as *mut c_void))?;
-                Some((pid, raw_val, access, path))
-            })
-            .collect()
+        let mut local = Vec::with_capacity(disk_handles.len());
+        for (pid, raw_val, access, dup_raw, object_ptr) in disk_handles {
+            if object_ptr != 0 && pool.is_hung_object(object_ptr) {
+                unsafe {
+                    let _ = CloseHandle(HANDLE(dup_raw as *mut c_void));
+                }
+                continue;
+            }
+            match pool.resolve_disk_handle_path(HANDLE(dup_raw as *mut c_void)) {
+                ResolveOutcome::Resolved(path) => local.push((pid, raw_val, access, path)),
+                ResolveOutcome::Unresolvable => {}
+                ResolveOutcome::TimedOut => pool.mark_hung_object(object_ptr),
+                ResolveOutcome::PoolExhausted => pool_exhausted_count += 1,
+            }
+        }
+        local
     } else {
         let chunks = 4.min(disk_handles.len());
         let chunk_size = disk_handles.len().div_ceil(chunks);
@@ -578,29 +600,40 @@ fn scan_handles_and_cwd(
             for (slot_idx, chunk) in disk_handles.chunks(chunk_size).enumerate() {
                 join_handles.push(s.spawn(move || {
                     let mut local = Vec::with_capacity(chunk.len());
-                    for &(pid, raw_val, access, dup_raw) in chunk {
-                        if let Some(path) =
-                            pool.resolve_on_slot(slot_idx, HANDLE(dup_raw as *mut c_void))
-                        {
-                            local.push((pid, raw_val, access, path));
+                    let mut exhausted = 0usize;
+                    for &(pid, raw_val, access, dup_raw, object_ptr) in chunk {
+                        if object_ptr != 0 && pool.is_hung_object(object_ptr) {
+                            unsafe {
+                                let _ = CloseHandle(HANDLE(dup_raw as *mut c_void));
+                            }
+                            continue;
+                        }
+                        match pool.resolve_on_slot(slot_idx, HANDLE(dup_raw as *mut c_void)) {
+                            ResolveOutcome::Resolved(path) => {
+                                local.push((pid, raw_val, access, path));
+                            }
+                            ResolveOutcome::Unresolvable => {}
+                            ResolveOutcome::TimedOut => pool.mark_hung_object(object_ptr),
+                            ResolveOutcome::PoolExhausted => exhausted += 1,
                         }
                     }
-                    local
+                    (local, exhausted)
                 }));
             }
             for jh in join_handles {
-                if let Ok(local) = jh.join() {
+                if let Ok((local, exhausted)) = jh.join() {
                     results.extend(local);
+                    pool_exhausted_count += exhausted;
                 }
             }
         });
         results
     };
 
-    if resolved_hits.len() != expected {
+    if pool_exhausted_count > 0 {
         return Err(UnholdError::System(format!(
-            "扫描不完整，{} 个磁盘句柄路径解析失败，请重试",
-            expected - resolved_hits.len()
+            "扫描不完整，{} 个磁盘句柄未能完成路径解析，请重试",
+            pool_exhausted_count
         )));
     }
     for (pid, raw_val, granted_access, raw_path) in resolved_hits {
@@ -661,6 +694,14 @@ fn classify_granted_access(granted_access: u32) -> AccessMode {
 // 固定工作线程池 + 50ms 单句柄防死锁路径解析器
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResolveOutcome {
+    Resolved(String),
+    Unresolvable,
+    TimedOut,
+    PoolExhausted,
+}
+
 struct ResolveTask {
     raw_handle: usize,
     reply: mpsc::SyncSender<Option<String>>,
@@ -683,6 +724,8 @@ struct PathResolverPool {
     workers: Vec<Mutex<Option<WorkerSlot>>>,
     next_rr: AtomicUsize,
     retired: Mutex<Vec<thread::JoinHandle<()>>>,
+    max_retired: usize,
+    hung_objects: Mutex<HashSet<usize>>,
 }
 
 impl PathResolverPool {
@@ -697,52 +740,95 @@ impl PathResolverPool {
                 workers,
                 next_rr: AtomicUsize::new(0),
                 retired: Mutex::new(Vec::new()),
+                max_retired: MAX_HUNG_WORKER_REPLACEMENTS,
+                hung_objects: Mutex::new(HashSet::new()),
             }
         })
     }
 
+    fn snapshot_hung_objects(&self) -> HashSet<usize> {
+        self.hung_objects
+            .lock()
+            .map(|set| set.clone())
+            .unwrap_or_default()
+    }
+
+    fn is_hung_object(&self, object_ptr: usize) -> bool {
+        object_ptr != 0
+            && self
+                .hung_objects
+                .lock()
+                .map(|set| set.contains(&object_ptr))
+                .unwrap_or(false)
+    }
+
+    fn mark_hung_object(&self, object_ptr: usize) {
+        if object_ptr == 0 {
+            return;
+        }
+        if let Ok(mut set) = self.hung_objects.lock() {
+            set.insert(object_ptr);
+        }
+    }
+
+    fn retain_live_hung_objects(&self, live: &HashSet<usize>) {
+        if let Ok(mut set) = self.hung_objects.lock() {
+            set.retain(|obj| live.contains(obj));
+        }
+    }
+
     /// 接收已确认是 FILE_TYPE_DISK 的复制句柄所有权；超时 50ms 立即放弃并防死锁
-    fn resolve_disk_handle_path(&self, handle: HANDLE) -> Option<String> {
+    fn resolve_disk_handle_path(&self, handle: HANDLE) -> ResolveOutcome {
         let slot_idx = self.next_rr.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         self.resolve_on_slot(slot_idx, handle)
     }
 
-    fn resolve_on_slot(&self, slot_idx: usize, handle: HANDLE) -> Option<String> {
+    fn resolve_on_slot(&self, slot_idx: usize, handle: HANDLE) -> ResolveOutcome {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let task = ResolveTask {
             raw_handle: handle.0 as usize,
             reply: reply_tx,
         };
-        let mut guard = self.workers[slot_idx % self.workers.len()].lock().ok()?;
+        let Ok(mut guard) = self.workers[slot_idx % self.workers.len()].lock() else {
+            return ResolveOutcome::PoolExhausted;
+        };
 
         if guard.is_none() {
-            let mut retired = self.retired.lock().ok()?;
+            let Ok(mut retired) = self.retired.lock() else {
+                return ResolveOutcome::PoolExhausted;
+            };
             retired.retain(|worker| !worker.is_finished());
-            if retired.len() >= MAX_HUNG_WORKER_REPLACEMENTS {
-                return None;
+            if retired.len() >= self.max_retired {
+                return ResolveOutcome::PoolExhausted;
             }
             *guard = spawn_resolver_worker(slot_idx)
                 .map_err(|err| warn!("无法创建路径解析线程，{err}"))
                 .ok();
         }
 
-        if guard.as_ref()?.tx.send(task).is_err() {
+        let Some(slot) = guard.as_ref() else {
+            return ResolveOutcome::PoolExhausted;
+        };
+        if slot.tx.send(task).is_err() {
             *guard = None;
-            return None;
+            return ResolveOutcome::PoolExhausted;
         }
 
         match reply_rx.recv_timeout(Duration::from_millis(HANDLE_RESOLVE_TIMEOUT_MS)) {
-            Ok(path) => path,
+            Ok(Some(path)) => ResolveOutcome::Resolved(path),
+            Ok(None) => ResolveOutcome::Unresolvable,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                warn!("句柄路径查询超过 {HANDLE_RESOLVE_TIMEOUT_MS}ms，已跳过以防止死锁");
-                if let Some(slot) = guard.take() {
-                    self.retired.lock().ok()?.push(slot.worker);
+                debug!("句柄路径查询超过 {HANDLE_RESOLVE_TIMEOUT_MS}ms，已跳过并记录以防止重复阻塞");
+                if let Some(slot) = guard.take()
+                    && let Ok(mut retired) = self.retired.lock()
+                {
+                    retired.push(slot.worker);
                 }
-                None
+                ResolveOutcome::TimedOut
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 *guard = None;
-                None
+                ResolveOutcome::PoolExhausted
             }
         }
     }
@@ -752,6 +838,7 @@ fn spawn_resolver_worker(id: usize) -> std::io::Result<WorkerSlot> {
     let (tx, rx) = mpsc::sync_channel::<ResolveTask>(1);
     let worker = thread::Builder::new()
         .name(format!("unhold-path-worker-{id}"))
+        .stack_size(256 * 1024)
         .spawn(move || {
             while let Ok(task) = rx.recv() {
                 let handle = HANDLE(task.raw_handle as *mut c_void);
@@ -1115,6 +1202,8 @@ mod pool_tests {
             workers: vec![Mutex::new(None)],
             next_rr: AtomicUsize::new(0),
             retired: Mutex::new(Vec::new()),
+            max_retired: 4,
+            hung_objects: Mutex::new(HashSet::new()),
         };
         let new_handle = || {
             HANDLE(
@@ -1124,7 +1213,7 @@ mod pool_tests {
             )
         };
         let mut resume = Vec::new();
-        for _ in 0..MAX_HUNG_WORKER_REPLACEMENTS {
+        for _ in 0..pool.max_retired {
             let (tx, rx) = mpsc::sync_channel::<ResolveTask>(1);
             let (signal, wait) = mpsc::channel();
             let worker = thread::spawn(move || {
@@ -1134,9 +1223,15 @@ mod pool_tests {
             });
             *pool.workers[0].lock().unwrap() = Some(WorkerSlot { tx, worker });
             resume.push(signal);
-            assert!(pool.resolve_disk_handle_path(new_handle()).is_none());
+            assert_eq!(
+                pool.resolve_disk_handle_path(new_handle()),
+                ResolveOutcome::TimedOut
+            );
         }
-        assert!(pool.resolve_disk_handle_path(new_handle()).is_none());
+        assert_eq!(
+            pool.resolve_disk_handle_path(new_handle()),
+            ResolveOutcome::PoolExhausted
+        );
         for signal in resume {
             signal.send(()).unwrap();
         }
@@ -1151,7 +1246,34 @@ mod pool_tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(pool.resolve_disk_handle_path(new_handle()).is_some());
+        assert!(matches!(
+            pool.resolve_disk_handle_path(new_handle()),
+            ResolveOutcome::Resolved(_)
+        ));
         assert!(pool.retired.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hung_objects_cache_tracks_and_evicts_closed_objects() {
+        let pool = PathResolverPool {
+            workers: vec![Mutex::new(None)],
+            next_rr: AtomicUsize::new(0),
+            retired: Mutex::new(Vec::new()),
+            max_retired: 4,
+            hung_objects: Mutex::new(HashSet::new()),
+        };
+        pool.mark_hung_object(0);
+        pool.mark_hung_object(0x1111);
+        pool.mark_hung_object(0x2222);
+        let snap = pool.snapshot_hung_objects();
+        assert!(!snap.contains(&0));
+        assert!(snap.contains(&0x1111));
+        assert!(snap.contains(&0x2222));
+
+        let live: HashSet<usize> = [0x2222, 0x3333].into_iter().collect();
+        pool.retain_live_hung_objects(&live);
+        let snap_after = pool.snapshot_hung_objects();
+        assert!(!snap_after.contains(&0x1111));
+        assert!(snap_after.contains(&0x2222));
     }
 }
