@@ -124,6 +124,91 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// Linux 下确保用户态图标主题目录存在 `unhold.svg`，并补齐已有 `unhold.desktop` 的 `StartupWMClass`，
+/// 供银河麒麟（UKUI / kylin-wlcom）与主流 Wayland/X11 任务栏按 `app_id` / `WM_CLASS` 解析图标。
+#[cfg(target_os = "linux")]
+pub fn ensure_linux_desktop_icon() {
+    if is_elevated() {
+        return;
+    }
+    let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
+        })
+    else {
+        return;
+    };
+    ensure_desktop_icon_in_dir(&data_dir);
+}
+
+#[cfg(any(target_os = "linux", test))]
+const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/icon.svg");
+
+#[cfg(any(target_os = "linux", test))]
+fn write_file_if_changed(path: &std::path::Path, content: &[u8]) {
+    if let Ok(existing) = std::fs::read(path)
+        && existing == content
+    {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, content);
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ensure_desktop_icon_in_dir(data_dir: &std::path::Path) {
+    // 1. 标准 hicolor 主题路径（Wayland kylin-wlcom / Qt QIcon::fromTheme / GTK 共用）
+    let hicolor_svg = data_dir
+        .join("icons")
+        .join("hicolor")
+        .join("scalable")
+        .join("apps")
+        .join("unhold.svg");
+    write_file_if_changed(&hicolor_svg, APP_ICON_SVG);
+
+    // 2. UKUI 3.x Wayland 任务栏回退直接查找 `~/.local/share/icons/<id>.svg`
+    let direct_svg = data_dir.join("icons").join("unhold.svg");
+    write_file_if_changed(&direct_svg, APP_ICON_SVG);
+
+    // 3. 若用户已通过旧版 install-user.sh 创建 unhold.desktop，自动补齐 StartupWMClass=unhold
+    let desktop_file = data_dir.join("applications").join("unhold.desktop");
+    if let Ok(existing) = std::fs::read_to_string(&desktop_file) {
+        let has_wm_class = existing
+            .lines()
+            .any(|line| line.trim_start().starts_with("StartupWMClass="));
+        if !has_wm_class && existing.contains("[Desktop Entry]") {
+            let mut updated = existing;
+            if !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str("StartupWMClass=unhold\n");
+            let _ = std::fs::write(&desktop_file, updated);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_autostart_desktop(launcher: &std::path::Path) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=unhold (松手)\n\
+         Comment=外置存储安全弹出与文件解锁\n\
+         Exec=\"{}\" --minimized\n\
+         Icon=unhold\n\
+         Terminal=false\n\
+         StartupWMClass=unhold\n\
+         X-GNOME-Autostart-enabled=true\n",
+        launcher.display()
+    )
+}
+
 /// 检查开机自启是否已启用
 pub fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
@@ -829,18 +914,9 @@ mod linux_impl {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建 autostart 目录失败: {e}"))?;
         }
+        super::ensure_linux_desktop_icon();
         let launcher = resolve_launcher_path()?;
-        let desktop = format!(
-            "[Desktop Entry]\n\
-             Type=Application\n\
-             Name=unhold\n\
-             Comment=外置存储安全弹出与文件解锁\n\
-             Exec=\"{}\" --minimized\n\
-             Icon=drive-removable-media\n\
-             Terminal=false\n\
-             X-GNOME-Autostart-enabled=true\n",
-            launcher.display()
-        );
+        let desktop = super::format_autostart_desktop(&launcher);
         std::fs::write(&path, desktop).map_err(|e| format!("写入开机自启文件失败: {e}"))
     }
 
@@ -1204,5 +1280,50 @@ mod tests {
             no_agent,
             Err(RelaunchError::Failed(ref msg)) if msg.contains("Polkit Agent")
         ));
+    }
+
+    #[test]
+    fn ensure_desktop_icon_installs_svg_and_patches_existing_desktop_entry() {
+        let dir = std::env::temp_dir().join(format!("unhold-icon-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let apps_dir = dir.join("applications");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        let desktop_path = apps_dir.join("unhold.desktop");
+        std::fs::write(
+            &desktop_path,
+            "[Desktop Entry]\nType=Application\nName=unhold\nIcon=unhold\n",
+        )
+        .unwrap();
+
+        ensure_desktop_icon_in_dir(&dir);
+
+        assert_eq!(
+            std::fs::read(
+                dir.join("icons")
+                    .join("hicolor")
+                    .join("scalable")
+                    .join("apps")
+                    .join("unhold.svg")
+            )
+            .unwrap(),
+            APP_ICON_SVG
+        );
+        assert_eq!(
+            std::fs::read(dir.join("icons").join("unhold.svg")).unwrap(),
+            APP_ICON_SVG
+        );
+        let updated = std::fs::read_to_string(&desktop_path).unwrap();
+        assert!(updated.contains("StartupWMClass=unhold\n"));
+
+        // 幂等校验：再次调用不会重复追加 StartupWMClass
+        ensure_desktop_icon_in_dir(&dir);
+        let updated_again = std::fs::read_to_string(&desktop_path).unwrap();
+        assert_eq!(updated_again.matches("StartupWMClass=").count(), 1);
+
+        let autostart = format_autostart_desktop(std::path::Path::new("/opt/unhold/run.sh"));
+        assert!(autostart.contains("Icon=unhold\n"));
+        assert!(autostart.contains("StartupWMClass=unhold\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

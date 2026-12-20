@@ -439,82 +439,108 @@ mod windows_impl {
     }
 }
 
+/// 纯 Rust 绘制 unhold 品牌图标（蓝色圆角底 + 白色安全弹出三角形与底座横杠）。
+/// 返回 RGBA 像素数组，供 Linux X11 窗口 `_NET_WM_ICON`、SNI 托盘与 XEmbed 托盘共用，零外部图片库依赖。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn render_brand_icon_rgba(size: u32) -> Vec<u8> {
+    let s = size as usize;
+    let mut rgba = vec![0u8; s * s * 4];
+    let fsize = size as f32;
+    let margin = fsize * 0.06;
+    let radius = fsize * 0.22;
+    let min_c = margin;
+    let max_c = fsize - margin;
+
+    for y in 0..s {
+        for x in 0..s {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+
+            // 圆角矩形距离判断
+            let mut inside_bg = fx >= min_c && fx <= max_c && fy >= min_c && fy <= max_c;
+            if inside_bg {
+                let cx = if fx < min_c + radius {
+                    Some(min_c + radius)
+                } else if fx > max_c - radius {
+                    Some(max_c - radius)
+                } else {
+                    None
+                };
+                let cy = if fy < min_c + radius {
+                    Some(min_c + radius)
+                } else if fy > max_c - radius {
+                    Some(max_c - radius)
+                } else {
+                    None
+                };
+                if let (Some(cx), Some(cy)) = (cx, cy) {
+                    let dx = fx - cx;
+                    let dy = fy - cy;
+                    if dx * dx + dy * dy > radius * radius {
+                        inside_bg = false;
+                    }
+                }
+            }
+
+            if !inside_bg {
+                continue;
+            }
+
+            // 归一化坐标 [0, 1] 绘制白色弹出标志：上三角 + 下横杠
+            let nx = fx / fsize;
+            let ny = fy / fsize;
+
+            let in_triangle = ny >= 0.24 && ny <= 0.56 && (nx - 0.5).abs() <= (ny - 0.24) * 0.88;
+            let in_bar = ny >= 0.65 && ny <= 0.76 && nx >= 0.24 && nx <= 0.76;
+
+            let idx = (y * s + x) * 4;
+            if in_triangle || in_bar {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            } else {
+                // #2563EB 品牌主蓝
+                rgba[idx] = 0x25;
+                rgba[idx + 1] = 0x63;
+                rgba[idx + 2] = 0xEB;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    rgba
+}
+
+/// 生成符合 EWMH `_NET_WM_ICON` 规范的多尺寸 CARDINAL(ARGB32) 序列，供 X11 任务栏（含银河麒麟 UKUI）直接取图。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_net_wm_icon_cardinals(sizes: &[u32]) -> Vec<u32> {
+    let total_len: usize = sizes
+        .iter()
+        .map(|&s| 2usize.saturating_add((s as usize).saturating_mul(s as usize)))
+        .sum();
+    let mut data = Vec::with_capacity(total_len);
+    for &size in sizes {
+        if size == 0 {
+            continue;
+        }
+        let rgba = render_brand_icon_rgba(size);
+        data.push(size);
+        data.push(size);
+        for px in rgba.chunks_exact(4) {
+            let argb = ((px[3] as u32) << 24)
+                | ((px[0] as u32) << 16)
+                | ((px[1] as u32) << 8)
+                | (px[2] as u32);
+            data.push(argb);
+        }
+    }
+    data
+}
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
     use ksni::blocking::TrayMethods;
-
-    /// 纯 Rust 绘制 unhold 品牌托盘图标（蓝色圆角底 + 白色安全弹出三角形与底座横杠）
-    /// 返回 RGBA 像素数组，供 SNI(ARGB32 大端) 与 X11 XEmbed(BGRX 小端) 共用，零外部图片库依赖
-    fn render_brand_icon_rgba(size: u32) -> Vec<u8> {
-        let s = size as usize;
-        let mut rgba = vec![0u8; s * s * 4];
-        let fsize = size as f32;
-        let margin = fsize * 0.06;
-        let radius = fsize * 0.22;
-        let min_c = margin;
-        let max_c = fsize - margin;
-
-        for y in 0..s {
-            for x in 0..s {
-                let fx = x as f32 + 0.5;
-                let fy = y as f32 + 0.5;
-
-                // 圆角矩形距离判断
-                let mut inside_bg = fx >= min_c && fx <= max_c && fy >= min_c && fy <= max_c;
-                if inside_bg {
-                    let cx = if fx < min_c + radius {
-                        Some(min_c + radius)
-                    } else if fx > max_c - radius {
-                        Some(max_c - radius)
-                    } else {
-                        None
-                    };
-                    let cy = if fy < min_c + radius {
-                        Some(min_c + radius)
-                    } else if fy > max_c - radius {
-                        Some(max_c - radius)
-                    } else {
-                        None
-                    };
-                    if let (Some(cx), Some(cy)) = (cx, cy) {
-                        let dx = fx - cx;
-                        let dy = fy - cy;
-                        if dx * dx + dy * dy > radius * radius {
-                            inside_bg = false;
-                        }
-                    }
-                }
-
-                if !inside_bg {
-                    continue;
-                }
-
-                // 归一化坐标 [0, 1] 绘制白色弹出标志：上三角 + 下横杠
-                let nx = fx / fsize;
-                let ny = fy / fsize;
-
-                let in_triangle =
-                    ny >= 0.24 && ny <= 0.56 && (nx - 0.5).abs() <= (ny - 0.24) * 0.88;
-                let in_bar = ny >= 0.65 && ny <= 0.76 && nx >= 0.24 && nx <= 0.76;
-
-                let idx = (y * s + x) * 4;
-                if in_triangle || in_bar {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                } else {
-                    // #2563EB 品牌主蓝
-                    rgba[idx] = 0x25;
-                    rgba[idx + 1] = 0x63;
-                    rgba[idx + 2] = 0xEB;
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
-        rgba
-    }
 
     fn brand_ksni_icon(size: u32) -> ksni::Icon {
         let mut data = render_brand_icon_rgba(size);
@@ -568,7 +594,9 @@ mod linux_impl {
         }
 
         fn icon_name(&self) -> String {
-            "drive-removable-media".into()
+            // 留空以优先使用 icon_pixmap：银河麒麟 ukui-panel 在 IconName 非空时会跳过 IconPixmap，
+            // 导致显示系统通用图标或主题缺图时空白。
+            String::new()
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -577,7 +605,7 @@ mod linux_impl {
 
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip {
-                icon_name: "drive-removable-media".into(),
+                icon_name: String::new(),
                 icon_pixmap: self.icons.clone(),
                 title: "unhold（松手）".into(),
                 description: "外置存储安全弹出与文件解锁".into(),
@@ -846,7 +874,7 @@ mod linux_impl {
         cb: F,
     ) -> (Option<ksni::blocking::Handle<UnholdKsniTray>>, bool) {
         let cb: Arc<dyn Fn(TrayCommand) + Send + Sync> = Arc::new(cb);
-        let icons = vec![brand_ksni_icon(24), brand_ksni_icon(32)];
+        let icons = vec![brand_ksni_icon(24), brand_ksni_icon(32), brand_ksni_icon(48)];
 
         let make_tray = || UnholdKsniTray {
             devices: Arc::clone(&devices),
@@ -878,5 +906,43 @@ mod linux_impl {
 
         tracing::warn!("未检测到可用的系统托盘宿主（关闭窗口将直接退出程序）");
         (None, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_net_wm_icon_cardinals, render_brand_icon_rgba};
+
+    #[test]
+    fn render_brand_icon_rgba_has_expected_dimensions_and_opaque_center() {
+        let rgba = render_brand_icon_rgba(32);
+        assert_eq!(rgba.len(), 32 * 32 * 4);
+
+        // 四角圆角外区域应保持透明
+        assert_eq!(rgba[3], 0);
+        // 图标中心（弹出三角形区域）应为不透明白色
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(&rgba[center..center + 4], &[0xff, 0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn build_net_wm_icon_cardinals_encodes_multi_size_argb32() {
+        let data = build_net_wm_icon_cardinals(&[16, 32]);
+        let expected_len = (2 + 16 * 16) + (2 + 32 * 32);
+        assert_eq!(data.len(), expected_len);
+
+        // 第一组头部为 16x16
+        assert_eq!(data[0], 16);
+        assert_eq!(data[1], 16);
+        // 第二组紧随其后，头部为 32x32
+        let second_offset = 2 + 16 * 16;
+        assert_eq!(data[second_offset], 32);
+        assert_eq!(data[second_offset + 1], 32);
+
+        // 校验 32x32 中心像素编码为 ARGB32 白色 (0xFFFF_FFFF)
+        let center_pixel = data[second_offset + 2 + (16 * 32 + 16)];
+        assert_eq!(center_pixel, 0xffff_ffff);
+        // 校验 32x32 左上角透明像素编码为 0
+        assert_eq!(data[second_offset + 2], 0);
     }
 }

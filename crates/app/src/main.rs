@@ -143,6 +143,170 @@ fn apply_windows_titlebar_theme(win: &slint::winit_030::winit::window::Window, d
     }
 }
 
+#[cfg(target_os = "linux")]
+fn configure_linux_window_attributes(
+    attrs: slint::winit_030::winit::window::WindowAttributes,
+) -> slint::winit_030::winit::window::WindowAttributes {
+    use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
+    use slint::winit_030::winit::platform::x11::{WindowAttributesExtX11, WindowType};
+    use slint::winit_030::winit::window::Icon;
+
+    let mut attrs = attrs
+        .with_transparent(false)
+        .with_x11_window_type(vec![WindowType::Normal]);
+    attrs = WindowAttributesExtX11::with_name(attrs, "unhold", "unhold");
+    attrs = WindowAttributesExtWayland::with_name(attrs, "unhold", "unhold");
+    if let Ok(icon) = Icon::from_rgba(tray::render_brand_icon_rgba(64), 64, 64) {
+        attrs = attrs.with_window_icon(Some(icon));
+    }
+    attrs
+}
+
+#[cfg(target_os = "linux")]
+fn linux_x11_window_id(win: &slint::winit_030::winit::window::Window) -> Option<u32> {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = win.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok().filter(|&id| id != 0),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    }
+}
+
+/// 补齐 Linux X11/XWayland 窗口的任务栏标识、ICCCM WM_HINTS、多尺寸 `_NET_WM_ICON` 与正常窗口类型提示。
+///
+/// 解决银河麒麟（UKUI 3.x / 4.x）任务栏在 `winit` 默认属性缺失（如空 `WM_CLASS` instance、缺 `WM_HINTS` /
+/// `WM_CLIENT_LEADER` / `_KDE_NET_WM_DESKTOP_FILE` 或单尺寸图标）时无法显示或匹配窗口图标的问题。
+#[cfg(target_os = "linux")]
+fn apply_linux_x11_taskbar_hints(xwindow: u32, set_properties: bool) {
+    use x11rb::connection::Connection;
+    use x11rb::properties::{WmHints, WmHintsState};
+    use x11rb::protocol::xproto::{
+        AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode,
+    };
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return;
+    };
+    let Some(root_win) = conn.setup().roots.get(screen_num).map(|s| s.root) else {
+        return;
+    };
+
+    let intern = |name: &str| -> Option<u32> {
+        conn.intern_atom(false, name.as_bytes())
+            .ok()?
+            .reply()
+            .ok()
+            .map(|r| r.atom)
+            .filter(|&a| a != x11rb::NONE)
+    };
+
+    if set_properties {
+        // 1. 修正 WM_CLASS 为非空双段 ("unhold", "unhold")，避免 Slint set_xdg_app_id 写入空 instance
+        let _ = conn.change_property8(
+            PropMode::REPLACE,
+            xwindow,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"unhold\0unhold\0",
+        );
+
+        // 2. 补齐 ICCCM WM_HINTS（NormalState + input=true + window_group=self）与 WM_CLIENT_LEADER
+        let mut wm_hints = WmHints::get(&conn, xwindow)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .flatten()
+            .unwrap_or_default();
+        wm_hints.input = Some(true);
+        wm_hints.initial_state = Some(WmHintsState::Normal);
+        wm_hints.window_group = Some(xwindow);
+        let _ = wm_hints.set(&conn, xwindow);
+
+        if let Some(client_leader) = intern("WM_CLIENT_LEADER") {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                xwindow,
+                client_leader,
+                AtomEnum::WINDOW,
+                &[xwindow],
+            );
+        }
+
+        // 3. 明确声明普通顶层窗口类型，防止被 UKUI 任务栏过滤
+        if let (Some(wm_type), Some(wm_type_normal)) = (
+            intern("_NET_WM_WINDOW_TYPE"),
+            intern("_NET_WM_WINDOW_TYPE_NORMAL"),
+        ) {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                xwindow,
+                wm_type,
+                AtomEnum::ATOM,
+                &[wm_type_normal],
+            );
+        }
+
+        // 4. 写入 KDE/UKUI 4.x 与 GTK 桌面文件标识，便于任务栏直接关联 unhold.desktop 与主题图标
+        if let Some(utf8) = intern("UTF8_STRING") {
+            if let Some(kde_desktop) = intern("_KDE_NET_WM_DESKTOP_FILE") {
+                let _ = conn.change_property8(
+                    PropMode::REPLACE,
+                    xwindow,
+                    kde_desktop,
+                    utf8,
+                    b"unhold",
+                );
+            }
+            if let Some(gtk_app_id) = intern("_GTK_APPLICATION_ID") {
+                let _ = conn.change_property8(
+                    PropMode::REPLACE,
+                    xwindow,
+                    gtk_app_id,
+                    utf8,
+                    b"unhold",
+                );
+            }
+        }
+
+        // 5. 写入多尺寸 EWMH _NET_WM_ICON，满足 UKUI KWindowSystem::icon(scale=false) 各档尺寸读取
+        if let Some(net_wm_icon) = intern("_NET_WM_ICON") {
+            let icon_data = tray::build_net_wm_icon_cardinals(&[16, 24, 32, 48, 64, 128]);
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                xwindow,
+                net_wm_icon,
+                AtomEnum::CARDINAL,
+                &icon_data,
+            );
+        }
+    }
+
+    // 6. 请求窗口管理器移除可能残留的 SKIP_TASKBAR / SKIP_PAGER 状态（0 = _NET_WM_STATE_REMOVE）
+    if let (Some(wm_state), Some(skip_taskbar), Some(skip_pager)) = (
+        intern("_NET_WM_STATE"),
+        intern("_NET_WM_STATE_SKIP_TASKBAR"),
+        intern("_NET_WM_STATE_SKIP_PAGER"),
+    ) {
+        let msg = ClientMessageEvent::new(
+            32,
+            xwindow,
+            wm_state,
+            ClientMessageData::from([0u32, skip_taskbar, skip_pager, 1u32, 0u32]),
+        );
+        let _ = conn.send_event(
+            false,
+            root_win,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            msg,
+        );
+    }
+
+    let _ = conn.flush();
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -195,13 +359,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         single_instance::InstanceStatus::Primary(guard) => guard,
     };
 
+    // 确保当前用户图标目录已具备 unhold.svg（便携模式运行也便于 Wayland/UKUI 按 app_id 查找图标）
+    #[cfg(target_os = "linux")]
+    system::ensure_linux_desktop_icon();
+
     // 默认采用 winit + CPU 软渲染（兼容 Win7 及国产信创无 3D 驱动环境）
-    let _ = slint::BackendSelector::new()
+    let selector = slint::BackendSelector::new()
         .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select();
+        .renderer_name("software".into());
+    #[cfg(target_os = "linux")]
+    let selector = selector.with_winit_window_attributes_hook(configure_linux_window_attributes);
+    let _ = selector.select();
 
     let app = AppWindow::new()?;
+    // 持久化 XDG app_id，确保 Wayland 首次显示及隐藏到托盘后重新唤起窗口时均携带 app_id="unhold"
+    #[cfg(target_os = "linux")]
+    let _ = slint::set_xdg_app_id("unhold");
     app.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     #[cfg(windows)]
     app.set_ui_font_family(SharedString::from("Microsoft YaHei"));
@@ -223,6 +396,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ctrl = AppController::new(app.as_weak(), initial_settings);
 
+    #[cfg(target_os = "linux")]
+    let linux_x11_hints_state = std::rc::Rc::new(std::cell::Cell::new((0u32, false)));
+
     // 绑定窗口原生文件拖放事件（支持多文件防抖合并扫描）与系统深/浅色实时跟随事件
     {
         let weak = app.as_weak();
@@ -230,11 +406,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let drop_batch = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let pending = drop_batch.clone();
         let ctrl_drop = Arc::clone(&ctrl);
+        #[cfg(target_os = "linux")]
+        let linux_x11_hints_state_ev = linux_x11_hints_state.clone();
         app.on_scan_dropped_files(move || {
             let paths = std::mem::take(&mut *pending.borrow_mut());
             ctrl_drop.scan_file_paths(paths);
         });
-        app.window().on_winit_window_event(move |_window, event| {
+        app.window().on_winit_window_event(move |window, event| {
+            #[cfg(not(target_os = "linux"))]
+            let _ = window;
+            #[cfg(target_os = "linux")]
+            {
+                let _ = window.with_winit_window(|win| {
+                    if let Some(xid) = linux_x11_window_id(win) {
+                        let (applied_xid, state_cleared) = linux_x11_hints_state_ev.get();
+                        let is_mapped_event = matches!(
+                            event,
+                            WindowEvent::RedrawRequested | WindowEvent::Focused(true)
+                        );
+                        if applied_xid != xid {
+                            apply_linux_x11_taskbar_hints(xid, true);
+                            linux_x11_hints_state_ev.set((xid, is_mapped_event));
+                        } else if !state_cleared && is_mapped_event {
+                            apply_linux_x11_taskbar_hints(xid, false);
+                            linux_x11_hints_state_ev.set((xid, true));
+                        }
+                    }
+                });
+            }
             match event {
                 WindowEvent::HoveredFile(_) => {
                     if let Some(ui) = weak.upgrade() {
@@ -345,8 +544,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 点击关闭：托盘可用时隐藏回托盘并休眠监测线程（0% CPU）；无托盘宿主时正常退出，避免变成无法唤起的后台幽灵进程
     {
         let ctrl_hide = Arc::clone(&ctrl);
+        #[cfg(target_os = "linux")]
+        let linux_x11_hints_state_hide = linux_x11_hints_state.clone();
         app.window().on_close_requested(move || {
             ctrl_hide.set_window_visible(false);
+            #[cfg(target_os = "linux")]
+            linux_x11_hints_state_hide.set((0, false));
             if !tray_available {
                 let _ = slint::quit_event_loop();
             }
