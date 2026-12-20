@@ -108,8 +108,10 @@ mod windows_impl {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
+    use std::collections::HashMap;
     use zbus::MatchRule;
     use zbus::blocking::{Connection, MessageIterator};
+    use zbus::zvariant::OwnedValue;
 
     pub fn spawn<F: Fn() + Send + Sync + 'static>(cb: F) {
         let _ = thread::Builder::new()
@@ -119,10 +121,10 @@ mod linux_impl {
                     tracing::warn!("无法连接系统 D-Bus，Linux 热插拔监听未启动");
                     return;
                 };
+                // 同时监听 UDisks2 的增删对象与属性变更（如外置盘插入后桌面自动挂载导致的 MountPoints 更新）
                 let rule = MatchRule::builder()
                     .msg_type(zbus::message::Type::Signal)
                     .sender("org.freedesktop.UDisks2")
-                    .and_then(|b| b.interface("org.freedesktop.DBus.ObjectManager"))
                     .map(|b| b.build());
 
                 let Ok(rule) = rule else {
@@ -134,11 +136,37 @@ mod linux_impl {
                 };
 
                 for msg in iter.flatten() {
-                    if let Some(member) = msg.header().member() {
-                        let name = member.as_str();
-                        if name == "InterfacesAdded" || name == "InterfacesRemoved" {
-                            cb();
-                        }
+                    let header = msg.header();
+                    let Some(member) = header.member() else {
+                        continue;
+                    };
+                    let member_name = member.as_str();
+                    let iface_name = header.interface().map(|i| i.as_str()).unwrap_or("");
+
+                    let should_refresh = if iface_name == "org.freedesktop.DBus.ObjectManager" {
+                        member_name == "InterfacesAdded" || member_name == "InterfacesRemoved"
+                    } else if iface_name == "org.freedesktop.DBus.Properties"
+                        && member_name == "PropertiesChanged"
+                    {
+                        msg.body()
+                            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                            .is_ok_and(|(target_iface, changed, invalidated)| {
+                                (target_iface == "org.freedesktop.UDisks2.Filesystem"
+                                    && (changed.contains_key("MountPoints")
+                                        || invalidated.iter().any(|k| k == "MountPoints")))
+                                    || (target_iface == "org.freedesktop.UDisks2.Drive"
+                                        && (changed.contains_key("MediaAvailable")
+                                            || changed.contains_key("Size")
+                                            || invalidated
+                                                .iter()
+                                                .any(|k| k == "MediaAvailable" || k == "Size")))
+                            })
+                    } else {
+                        false
+                    };
+
+                    if should_refresh {
+                        cb();
                     }
                 }
             });

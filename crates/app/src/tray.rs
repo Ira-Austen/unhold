@@ -1,14 +1,21 @@
 use std::sync::{Arc, Mutex};
 
-type TrayDevices = Arc<Mutex<Vec<(String, String)>>>;
+type TrayDevices = Arc<Mutex<Vec<TrayDevice>>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayDevice {
+    pub label: String,
+    pub command: Option<TrayCommand>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowMain,
     ShowFileUnlock,
     #[cfg_attr(not(windows), allow(dead_code))]
     ScanFile(String),
     EjectDevice(String),
+    CancelEject(String),
     RelaunchAsAdmin,
     Quit,
 }
@@ -32,8 +39,11 @@ impl TrayHandle {
         self.available
     }
 
-    pub fn update_devices(&self, list: Vec<(String, String)>) {
+    pub fn update_devices(&self, list: Vec<TrayDevice>) {
         if let Ok(mut guard) = self.devices.lock() {
+            if *guard == list {
+                return;
+            }
             *guard = list;
         }
         #[cfg(target_os = "linux")]
@@ -141,7 +151,7 @@ mod windows_impl {
 
     struct TrayGlobalState {
         devices: TrayDevices,
-        menu: Mutex<Vec<(String, String)>>,
+        menu: Mutex<Vec<TrayDevice>>,
         callback: Box<dyn Fn(TrayCommand) + Send + Sync>,
     }
 
@@ -219,9 +229,9 @@ mod windows_impl {
                                 .menu
                                 .lock()
                                 .ok()
-                                .and_then(|items| items.get(idx).cloned());
-                            if let Some((key, _)) = item {
-                                (st.callback)(TrayCommand::EjectDevice(key));
+                                .and_then(|items| items.get(idx)?.command.clone());
+                            if let Some(command) = item {
+                                (st.callback)(command);
                             }
                         }
                         _ => {}
@@ -260,12 +270,17 @@ mod windows_impl {
                     let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(label.as_ptr()));
                 }
             } else {
-                for (idx, (_, name)) in devs.iter().enumerate() {
-                    let label = wide(format!("安全弹出：{name}"));
+                for (idx, device) in devs.iter().enumerate() {
+                    let label = wide(&device.label);
+                    let flags = if device.command.is_some() {
+                        MF_STRING
+                    } else {
+                        MF_STRING | MF_GRAYED
+                    };
                     unsafe {
                         let _ = AppendMenuW(
                             hmenu,
-                            MF_STRING,
+                            flags,
                             CMD_DEVICE_BASE + idx,
                             PCWSTR(label.as_ptr()),
                         );
@@ -586,13 +601,16 @@ mod linux_impl {
                         .into(),
                     );
                 } else {
-                    for (id, name) in devs.iter() {
-                        let id_clone = id.clone();
+                    for device in devs.iter() {
+                        let command = device.command.clone();
                         items.push(
                             ksni::menu::StandardItem {
-                                label: format!("安全弹出：{name}"),
+                                label: device.label.clone(),
+                                enabled: command.is_some(),
                                 activate: Box::new(move |this: &mut Self| {
-                                    (this.callback)(TrayCommand::EjectDevice(id_clone.clone()));
+                                    if let Some(cmd) = command.clone() {
+                                        (this.callback)(cmd);
+                                    }
                                 }),
                                 ..Default::default()
                             }

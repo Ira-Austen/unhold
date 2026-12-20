@@ -148,6 +148,7 @@ fn run_elevated_linux(exe: &Path, args: &[String]) -> Result<String, UnholdError
     };
 
     let output = Command::new(pkexec)
+        .stdin(std::process::Stdio::null())
         .arg(exe)
         .args(args)
         .arg("--json")
@@ -164,12 +165,31 @@ fn run_elevated_linux(exe: &Path, args: &[String]) -> Result<String, UnholdError
 
 fn check_output(code: i32, raw: String, stderr: &str) -> Result<String, UnholdError> {
     let json = serde_json::from_str::<serde_json::Value>(&raw);
+    // 有效 JSON 中的文件名和进程名不参与系统授权错误匹配。
+    if json.is_err() || (code != 0 && json.as_ref().is_ok_and(|v| v["error"].is_null())) {
+        let text = if json.is_err() {
+            format!("{raw}\n{stderr}")
+        } else {
+            stderr.to_owned()
+        };
+        if let Some(failure) = unhold_core::linux_parsers::authorization_failure(Some(code), &text)
+        {
+            return Err(UnholdError::PermissionDenied(failure.message().into()));
+        }
+    }
     if code != 0 || json.as_ref().is_ok_and(|v| v["ok"] == false) {
         let value = json.unwrap_or_default();
+        let fallback_text = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else if value.is_null() {
+            raw.trim()
+        } else {
+            ""
+        };
         let message = value["error"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .unwrap_or(stderr.trim());
+            .unwrap_or(fallback_text);
         let status = if code != 0 {
             code
         } else {
@@ -227,5 +247,28 @@ mod tests {
             5
         );
         assert_eq!(check_output(0, "{}".into(), "").unwrap(), "{}");
+    }
+
+    #[test]
+    fn uos_developer_mode_error_on_stdout_or_stderr_maps_to_permission_denied() {
+        let uos_msg =
+            "No root privileges. Please request root access in developer mode in Control Center.";
+        for code in [0, 1] {
+            for (raw, err_out) in [(uos_msg, ""), ("", uos_msg)] {
+                let err = check_output(code, raw.into(), err_out).unwrap_err();
+                assert!(matches!(err, UnholdError::PermissionDenied(_)));
+                assert!(err.to_string().contains("开发者模式"));
+            }
+        }
+        let valid = r#"{"target":"/path/developer mode","entries":[]}"#;
+        assert_eq!(check_output(0, valid.into(), "").unwrap(), valid);
+        let cancelled = check_output(
+            126,
+            String::new(),
+            "Error executing command: Request dismissed",
+        )
+        .unwrap_err();
+        assert!(matches!(cancelled, UnholdError::PermissionDenied(_)));
+        assert!(cancelled.to_string().contains("已取消"));
     }
 }

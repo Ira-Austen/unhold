@@ -40,3 +40,4 @@ windows = { workspace = true, features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 zbus.workspace = true
+x11rb = { version = "0.13", default-features = false }

@@ -315,6 +315,15 @@ fn system_conn_long_timeout() -> Result<Connection, UnholdError> {
         .map_err(|e| UnholdError::System(format!("建立长超时系统 D-Bus 连接失败: {e}")))
 }
 
+fn format_partition_label(fs_obj_path: &str) -> String {
+    if let Some(dev_name) = fs_obj_path.strip_prefix("/org/freedesktop/UDisks2/block_devices/")
+        && !dev_name.is_empty()
+    {
+        return format!("/dev/{dev_name}");
+    }
+    fs_obj_path.to_string()
+}
+
 pub(crate) fn unmount_filesystem(fs_obj_path: &str) -> Result<(), UnholdError> {
     let conn = system_conn_long_timeout()?;
     let proxy = Proxy::new(&conn, UDISKS2_SERVICE, fs_obj_path, IFACE_FILESYSTEM)
@@ -325,14 +334,15 @@ pub(crate) fn unmount_filesystem(fs_obj_path: &str) -> Result<(), UnholdError> {
         Ok(()) => Ok(()),
         Err(e) => {
             let msg = e.to_string();
+            let part = format_partition_label(fs_obj_path);
             if msg.contains("DeviceBusy") || msg.contains("target is busy") {
                 Err(UnholdError::Busy {
-                    message: format!("分区 {fs_obj_path} 正在被使用，无法卸载"),
+                    message: format!("分区 {part} 正在被使用，无法卸载"),
                     scan: None,
                 })
             } else if msg.contains("NotAuthorized") {
                 Err(UnholdError::PermissionDenied(format!(
-                    "UDisks2 拒绝卸载 {fs_obj_path}（需要授权）"
+                    "UDisks2 拒绝卸载 {part}（需要授权）"
                 )))
             } else {
                 Err(UnholdError::System(format!("UDisks2 Unmount 失败: {msg}")))

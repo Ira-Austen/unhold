@@ -131,6 +131,16 @@ pub enum LockTarget {
 }
 
 impl LockTarget {
+    /// 展示名称可能重复，重用扫描结果必须核对介质或完整路径。
+    pub fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Device(a), Self::Device(b)) => a.same_medium(b),
+            (Self::File(a), Self::File(b)) | (Self::Directory(a), Self::Directory(b)) => a == b,
+            (Self::Multiple(a), Self::Multiple(b)) => a == b,
+            _ => false,
+        }
+    }
+
     pub fn from_path(path: impl AsRef<Path>) -> Self {
         let p = path.as_ref().to_path_buf();
         if p.is_dir() {
@@ -277,17 +287,40 @@ pub struct LockEntry {
 }
 
 impl LockEntry {
-    pub(crate) fn same_holder(&self, expected: &Self) -> bool {
+    pub fn linux_uid(&self) -> Option<u32> {
+        self.user.as_deref()?.strip_prefix("uid:")?.parse().ok()
+    }
+
+    /// 仅用于识别疑似重启和避免重复操作，不能用于授权释放。
+    pub fn same_program(&self, other: &Self) -> bool {
+        self.user == other.user
+            && self.is_current_user == other.is_current_user
+            && match (&self.exe_path, &other.exe_path) {
+                (Some(a), Some(b)) => a == b,
+                _ => self.name.eq_ignore_ascii_case(&other.name),
+            }
+    }
+
+    /// 核验是否为同一操作系统进程实例且风险权限未静默升级（用于安全结束进程/关闭窗口）。
+    /// 允许进程在同目标下动态打开/关闭具体文件，避免因 `locked_paths` 瞬时波动误报“身份已变化”。
+    pub fn same_process_holder(&self, expected: &Self) -> bool {
         self.pid == expected.pid
             && self.name == expected.name
             && self.started_at.is_some()
             && self.started_at == expected.started_at
             && self.exe_path == expected.exe_path
-            && self.access_mode == expected.access_mode
             && self.user == expected.user
             && self.is_system_critical == expected.is_system_critical
-            && self.is_current_user == expected.is_current_user
-            && self.locked_paths.len() == expected.locked_paths.len()
+            // 提权助手以 root 为参照。仅当本次复核确认相同 UID 属于本人时接受视角变化。
+            && (self.is_current_user == expected.is_current_user
+                || (self.is_current_user && self.linux_uid().is_some()))
+            && self.access_mode != AccessMode::Unknown
+            && (expected.access_mode == AccessMode::Write || self.access_mode != AccessMode::Write)
+    }
+
+    /// 核验占用文件路径集合完全未变（用于单句柄精准断开等强一致场景）。
+    pub(crate) fn same_locked_paths(&self, expected: &Self) -> bool {
+        self.locked_paths.len() == expected.locked_paths.len()
             && self
                 .locked_paths
                 .iter()
@@ -308,6 +341,9 @@ pub struct ScanResult {
     pub in_flight_io: u64,
     /// 因无管理员/root 权限跳过扫描的进程数
     pub inaccessible_process_count: u32,
+    /// 仅用于本地刷新时核对深度记录，避免将无关进程的 PID 写入 CLI 输出。
+    #[serde(skip)]
+    pub inaccessible_pids: Vec<u32>,
     pub scan_duration_ms: u64,
 }
 
@@ -389,7 +425,7 @@ pub struct RepairOutcome {
 pub enum ReleaseAction {
     /// 仅关闭停留在目标盘的文件管理器窗口（不杀桌面进程）
     CloseExplorerWindow,
-    /// Win: WM_CLOSE / Linux: SIGTERM（等待程序自行落盘退出）
+    /// 已识别的编辑器仅请求关闭经确认的窗口。其他程序使用 Windows WM_CLOSE 或 Linux SIGTERM。
     GracefulClose,
     /// [Win 进阶] 仅断开指定只读句柄，不杀进程
     CloseHandleOnly,

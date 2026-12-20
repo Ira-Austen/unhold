@@ -157,10 +157,47 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
+/// 管理员模式重启失败分类（便于 UI 针对性展示弹窗引导或轻量提示）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelaunchError {
+    Cancelled(String),
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    DeveloperModeRequired {
+        summary: String,
+        detail: String,
+    },
+    Failed(String),
+}
+
+/// 进程托管/父进程诊断信息（用于解释为何进程在结束后自动重启）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessSupervisorInfo {
+    pub systemd_unit: Option<String>,
+    pub is_user_service: bool,
+    pub parent_pid: Option<u32>,
+    pub parent_name: Option<String>,
+}
+
+pub fn inspect_process_supervisor(pid: u32, ppid: Option<u32>) -> ProcessSupervisorInfo {
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::inspect_process_supervisor(pid, ppid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        ProcessSupervisorInfo {
+            parent_pid: ppid.filter(|&p| p > 4),
+            ..Default::default()
+        }
+    }
+}
+
 /// 请求以管理员权限重新启动主程序
 /// - Windows: 弹出 UAC 确认框；用户点击“是”返回 Ok(())，取消返回 Err
-/// - Linux (UOS / 银河麒麟等): 通过 `pkexec env DISPLAY=... XAUTHORITY=...` 弹出系统密码框输入开机密码提权
-pub fn relaunch_as_admin(minimized: bool, scan_path: Option<&str>) -> Result<(), String> {
+/// - Linux (UOS / 银河麒麟等): 通过 `pkexec /usr/bin/env DISPLAY=... XAUTHORITY=...` 弹出系统密码框提权，
+///   并等待捕获退出状态与输出（识别 UOS 未开启开发者模式、取消授权、缺少认证代理等错误）
+pub fn relaunch_as_admin(minimized: bool, scan_path: Option<&str>) -> Result<(), RelaunchError> {
     #[cfg(windows)]
     {
         windows_impl::relaunch_as_admin(minimized, scan_path)
@@ -172,7 +209,9 @@ pub fn relaunch_as_admin(minimized: bool, scan_path: Option<&str>) -> Result<(),
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (minimized, scan_path);
-        Err("当前平台暂不支持管理员模式重启".into())
+        Err(RelaunchError::Failed(
+            "当前平台暂不支持管理员模式重启".into(),
+        ))
     }
 }
 
@@ -562,8 +601,12 @@ mod windows_impl {
         }
     }
 
-    pub fn relaunch_as_admin(minimized: bool, scan_path: Option<&str>) -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    pub fn relaunch_as_admin(
+        minimized: bool,
+        scan_path: Option<&str>,
+    ) -> Result<(), super::RelaunchError> {
+        let exe = std::env::current_exe()
+            .map_err(|e| super::RelaunchError::Failed(format!("无法获取当前程序路径: {e}")))?;
         let verb = wide("runas");
         let file = wide(&exe);
         let mut params_str = String::from("--elevated-relaunch");
@@ -593,7 +636,7 @@ mod windows_impl {
         if (ret.0 as isize) > 32 {
             Ok(())
         } else {
-            Err("已取消管理员授权".into())
+            Err(super::RelaunchError::Cancelled("已取消管理员授权".into()))
         }
     }
 
@@ -801,11 +844,25 @@ mod linux_impl {
         std::fs::write(&path, desktop).map_err(|e| format!("写入开机自启文件失败: {e}"))
     }
 
+    fn find_env_bin() -> &'static str {
+        ["/usr/bin/env", "/bin/env"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .unwrap_or("env")
+    }
+
     /// 通过 pkexec 弹出国产桌面（UOS / 银河麒麟）图形密码框，显式透传 DISPLAY/XAUTHORITY/WAYLAND_DISPLAY
-    pub fn relaunch_as_admin(minimized: bool, scan_path: Option<&str>) -> Result<(), String> {
-        let pkexec =
-            find_pkexec().ok_or_else(|| "系统未安装 pkexec，无法以管理员权限启动".to_string())?;
-        let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    pub fn relaunch_as_admin(
+        minimized: bool,
+        scan_path: Option<&str>,
+    ) -> Result<(), super::RelaunchError> {
+        use std::process::Stdio;
+
+        let pkexec = find_pkexec().ok_or_else(|| {
+            super::RelaunchError::Failed("系统未安装 pkexec，无法以管理员权限启动".into())
+        })?;
+        let exe = std::env::current_exe()
+            .map_err(|e| super::RelaunchError::Failed(format!("无法获取当前程序路径: {e}")))?;
 
         let mut env_pairs: Vec<String> = vec!["SLINT_BACKEND=winit-software".into()];
         for key in [
@@ -813,6 +870,8 @@ mod linux_impl {
             "XAUTHORITY",
             "WAYLAND_DISPLAY",
             "XDG_RUNTIME_DIR",
+            "XDG_SESSION_TYPE",
+            "XDG_CURRENT_DESKTOP",
             "DBUS_SESSION_BUS_ADDRESS",
             "LANG",
             "LC_ALL",
@@ -842,7 +901,10 @@ mod linux_impl {
         env_pairs.push(format!("UNHOLD_REPLACE_SOCK={}", old_sock.display()));
 
         let mut cmd = Command::new(pkexec);
-        cmd.arg("env");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .arg(find_env_bin());
         for kv in &env_pairs {
             cmd.arg(kv);
         }
@@ -857,9 +919,42 @@ mod linux_impl {
             cmd.arg("--scan").arg(path);
         }
 
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| format!("调用 pkexec 提权失败: {e}"))
+        let child = cmd
+            .spawn()
+            .map_err(|e| super::RelaunchError::Failed(format!("调用 pkexec 提权失败: {e}")))?;
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| super::RelaunchError::Failed(format!("等待 pkexec 结果失败: {e}")))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        super::check_pkexec_output(output.status.code(), &stdout, &stderr)
+    }
+
+    pub fn inspect_process_supervisor(pid: u32, ppid: Option<u32>) -> super::ProcessSupervisorInfo {
+        let mut info = super::ProcessSupervisorInfo {
+            parent_pid: ppid.filter(|&p| p > 1),
+            ..Default::default()
+        };
+        if let Ok(cgroup) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            && let Some((unit, is_user)) =
+                unhold_core::linux_parsers::parse_proc_cgroup_service(&cgroup)
+        {
+            info.systemd_unit = Some(unit);
+            info.is_user_service = is_user;
+        }
+        if let Some(parent) = info.parent_pid {
+            let exe_name = std::fs::read_link(format!("/proc/{parent}/exe"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .filter(|s| !s.is_empty());
+            let comm = std::fs::read_to_string(format!("/proc/{parent}/comm"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            info.parent_name = exe_name.or(comm);
+        }
+        info
     }
 
     /// 通过 XDG Desktop Portal 读取桌面深色偏好（1 = prefer-dark），失败时回退检查 GTK_THEME
@@ -982,6 +1077,55 @@ pub(crate) fn quote_windows_arg(arg: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn check_pkexec_output(code: Option<i32>, stdout: &str, stderr: &str) -> Result<(), RelaunchError> {
+    use unhold_core::linux_parsers::{AuthorizationFailure, authorization_failure};
+    let mut parts = Vec::new();
+    let out = stdout.trim();
+    let err = stderr.trim();
+    if !err.is_empty() {
+        parts.push(err);
+    }
+    if !out.is_empty() && out != err {
+        parts.push(out);
+    }
+    let combined = parts.join("\n");
+    let lower = combined.to_ascii_lowercase();
+
+    if let Some(failure) = authorization_failure(code, &combined) {
+        let detail = failure.message().to_owned();
+        return Err(match failure {
+            AuthorizationFailure::DeveloperMode => RelaunchError::DeveloperModeRequired {
+                summary: "未获得 root 权限，请检查开发者模式".into(),
+                detail,
+            },
+            AuthorizationFailure::Cancelled => RelaunchError::Cancelled(detail),
+            _ => RelaunchError::Failed(detail),
+        });
+    }
+
+    if lower.contains("cannot open display")
+        || lower.contains("no protocol specified")
+        || lower.contains("authorization required")
+        || lower.contains("display")
+            && (lower.contains("failed") || lower.contains("denied") || lower.contains("refused"))
+    {
+        return Err(RelaunchError::Failed(format!(
+            "管理员窗口无法连接当前图形会话（X11/Wayland 授权受限）：{combined}"
+        )));
+    }
+
+    if code == Some(0) {
+        return Ok(());
+    }
+    let code_str = code.map(|c| c.to_string()).unwrap_or_else(|| "未知".into());
+    Err(if combined.is_empty() {
+        RelaunchError::Failed(format!("提权启动失败（状态码 {code_str}）"))
+    } else {
+        RelaunchError::Failed(format!("提权启动失败（状态码 {code_str}）：{combined}"))
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn file_uri(path: &[u8]) -> String {
     use std::fmt::Write;
 
@@ -1023,5 +1167,42 @@ mod tests {
             r#""C:\My Docs\report.docx""#
         );
         assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn classifies_uos_developer_mode_cancel_and_missing_polkit_agent() {
+        let msg =
+            "No root privileges. Please request root access in developer mode in Control Center.";
+        for code in [0, 1, 127] {
+            for (out, err) in [(msg, ""), ("", msg)] {
+                assert!(matches!(
+                    check_pkexec_output(Some(code), out, err),
+                    Err(RelaunchError::DeveloperModeRequired { ref summary, ref detail })
+                        if summary.contains("开发者模式") && detail.contains("控制中心")
+                ));
+            }
+        }
+        assert!(check_pkexec_output(Some(0), "", "").is_ok());
+        assert!(matches!(
+            check_pkexec_output(Some(127), "", "Not authorized"),
+            Err(RelaunchError::Failed(msg)) if msg.contains("授权策略") && !msg.contains("Polkit Agent")
+        ));
+
+        let cancelled = check_pkexec_output(
+            Some(126),
+            "",
+            "Error executing command as another user: Request dismissed",
+        );
+        assert!(matches!(cancelled, Err(RelaunchError::Cancelled(_))));
+
+        let no_agent = check_pkexec_output(
+            Some(127),
+            "",
+            "Error executing command as another user: Not authorized\nNo authentication agent found.",
+        );
+        assert!(matches!(
+            no_agent,
+            Err(RelaunchError::Failed(ref msg)) if msg.contains("Polkit Agent")
+        ));
     }
 }

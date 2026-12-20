@@ -2,6 +2,7 @@ pub mod linux_parsers;
 pub mod model;
 #[cfg(any(target_os = "linux", test))]
 mod mount_cycle;
+pub mod office;
 pub mod risk;
 pub mod traits;
 
@@ -158,7 +159,7 @@ fn confirm_eject_group<E: DeviceProvider + LockScanner + IoActivityProbe>(
     engine: &E,
     device: &RemovableDevice,
     probe_ms: u64,
-) -> Result<(), UnholdError> {
+) -> Result<Option<ScanResult>, UnholdError> {
     let group = || -> Result<Vec<RemovableDevice>, UnholdError> {
         Ok(engine
             .list_removable_devices()?
@@ -174,15 +175,19 @@ fn confirm_eject_group<E: DeviceProvider + LockScanner + IoActivityProbe>(
         )));
     }
     if volumes.len() == 1 {
-        return Ok(());
+        return Ok(None);
     }
     let samples = engine.probe_devices_write(&volumes, probe_ms);
     if samples.len() != volumes.len() {
         return Err(UnholdError::System("分区采样结果不完整，已停止弹出".into()));
     }
+    let mut sibling_busy = None;
     for (volume, sample) in volumes.iter().zip(samples) {
         let scan = engine.scan(&LockTarget::Device(volume.clone()))?;
-        require_idle(merge_activity(scan, sample))?;
+        let scan = require_idle(merge_activity(scan, sample))?;
+        if !volume.same_medium(device) && !scan.entries.is_empty() && sibling_busy.is_none() {
+            sibling_busy = Some(scan);
+        }
     }
     let current = group()?;
     if current.len() != volumes.len()
@@ -194,7 +199,7 @@ fn confirm_eject_group<E: DeviceProvider + LockScanner + IoActivityProbe>(
             "同一磁盘的分区已变化，请刷新后重试".into(),
         ));
     }
-    Ok(())
+    Ok(sibling_busy)
 }
 
 fn checked_eject<E: VolumeEjector>(
@@ -216,6 +221,56 @@ fn checked_eject<E: VolumeEjector>(
     Ok(outcome)
 }
 
+fn order_entries_for_release(entries: &[LockEntry]) -> Vec<LockEntry> {
+    use std::collections::{HashMap, HashSet};
+
+    let by_pid: HashMap<u32, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.pid, i))
+        .collect();
+    let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for (idx, e) in entries.iter().enumerate() {
+        if let Some(ppid) = e.ppid
+            && ppid != e.pid
+            && by_pid.contains_key(&ppid)
+        {
+            children.entry(ppid).or_default().push(idx);
+        } else {
+            roots.push(idx);
+        }
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut visited = HashSet::with_capacity(entries.len());
+    fn dfs(
+        idx: usize,
+        entries: &[LockEntry],
+        children: &HashMap<u32, Vec<usize>>,
+        visited: &mut HashSet<usize>,
+        out: &mut Vec<LockEntry>,
+    ) {
+        if !visited.insert(idx) {
+            return;
+        }
+        out.push(entries[idx].clone());
+        if let Some(kids) = children.get(&entries[idx].pid) {
+            for &kid in kids {
+                dfs(kid, entries, children, visited, out);
+            }
+        }
+    }
+    for root in roots {
+        dfs(root, entries, &children, &mut visited, &mut out);
+    }
+    for idx in 0..entries.len() {
+        if !visited.contains(&idx) {
+            dfs(idx, entries, &children, &mut visited, &mut out);
+        }
+    }
+    out
+}
+
 fn busy_with_scan(mut message: String, scan: ScanResult) -> UnholdError {
     if !scan.entries.is_empty() {
         message.push_str(&format!(
@@ -232,6 +287,32 @@ fn busy_with_scan(mut message: String, scan: ScanResult) -> UnholdError {
         message,
         scan: Some(Box::new(scan)),
     }
+}
+
+// 退出整个程序可能打断它向另一块外置盘复制文件，只有能排除跨盘占用时才自动请求退出。
+fn can_close_for_eject<E: DeviceProvider + LockScanner>(
+    engine: &E,
+    device: &RemovableDevice,
+    pid: u32,
+) -> Result<bool, UnholdError> {
+    let devices = engine.list_removable_devices()?;
+    if !devices.iter().any(|d| d.same_medium(device)) {
+        return Err(UnholdError::NotFound("设备已移除或更换".into()));
+    }
+    let paths: Vec<_> = devices
+        .into_iter()
+        .filter(|d| d.operation_key() != device.operation_key())
+        .flat_map(|d| d.mount_points)
+        .collect();
+    if paths.is_empty() {
+        return Ok(true);
+    }
+    let Ok(scan) = engine.scan(&LockTarget::Multiple(paths)) else {
+        return Ok(false);
+    };
+    Ok(scan.probe_error.is_none()
+        && !scan.inaccessible_pids.contains(&pid)
+        && !scan.entries.iter().any(|other| other.pid == pid))
 }
 
 /// 多卷设备先检查整盘写入。遇到占用时按目标卷释放并复查。
@@ -253,52 +334,159 @@ where
 
     let target = LockTarget::Device(device.clone());
 
-    let scan = require_idle(scan_with_activity(engine, &target, probe_ms)?)?;
-    confirm_eject_group(engine, device, probe_ms)?;
+    let mut scan = require_idle(scan_with_activity(engine, &target, probe_ms)?)?;
+    let sibling = confirm_eject_group(engine, device, probe_ms)?;
+    // 另一分区的占用只用于跟踪和诊断，不能按当前卷的路径关闭它的程序。
+    if scan.entries.is_empty()
+        && let Some(sibling) = sibling
+    {
+        return Err(busy_with_scan(busy_reason, sibling));
+    }
 
-    if !opts.release_safe && !opts.force {
+    // 编辑中的文档需要用户在应用内处理，直接返回占用路径，避免无效的再次卸载。
+    if (!opts.release_safe && !opts.force)
+        || (!scan.entries.is_empty() && scan.entries.iter().all(|e| office::app_name(e).is_some()))
+    {
         return Err(busy_with_scan(busy_reason, scan));
     }
 
-    let mut attempted = false;
-    for entry in &scan.entries {
-        let Some(action) = risk::recommended_action(entry) else {
-            continue;
-        };
-        // 前一个进程退出可能需要等待保存，下一次释放前重新确认占用与写入。
-        let fresh;
-        let entry = if attempted {
-            fresh = require_idle(scan_with_activity(engine, &target, probe_ms)?)?;
+    let initial_holders: std::collections::HashSet<_> =
+        scan.entries.iter().map(|e| (e.pid, e.started_at)).collect();
+    let mut tried: Vec<LockEntry> = Vec::new();
+
+    // 最多两轮按父进程优先顺序温和释放：
+    // 1) 父进程先退出，避免父进程重新拉起子进程；
+    // 2) 第一轮后若出现新占用者（非已尝试且未退出/自动重启的同一程序），再自动补清一轮。
+    for pass in 0..2 {
+        if pass > 0 {
+            // 两轮之间重新扫描过，首个新占用者也必须属于原介质且同盘各卷空闲。
             confirm_eject_group(engine, device, probe_ms)?;
-            let Some(current) = fresh.entries.iter().find(|e| e.same_holder(entry)) else {
+        }
+        let ordered = order_entries_for_release(&scan.entries);
+        let mut released_in_pass = false;
+
+        for original in ordered {
+            let Some(action) = risk::recommended_action(&original) else {
                 continue;
             };
-            current
-        } else {
-            entry
-        };
-        attempted = true;
-        if release_for_target(engine, &target, entry, action).is_err()
-            && opts.force
-            && entry.risk == RiskLevel::Caution
-            && !entry.is_system_critical
-            && !risk::is_explorer_process(&entry.name)
-        {
-            release_checked(engine, &target, entry, ReleaseAction::ForceTerminate)?;
+            if tried.iter().any(|old| {
+                (old.pid == original.pid && old.started_at == original.started_at)
+                    || (pass > 0 && old.same_program(&original))
+            }) {
+                continue;
+            }
+            // 前一个进程退出可能需要等待保存，下一次释放前重新确认占用与写入。
+            let fresh;
+            let entry = if released_in_pass {
+                fresh = require_idle(scan_with_activity(engine, &target, probe_ms)?)?;
+                confirm_eject_group(engine, device, probe_ms)?;
+                let Some(current) = fresh
+                    .entries
+                    .iter()
+                    .find(|e| e.same_process_holder(&original))
+                else {
+                    continue;
+                };
+                current
+            } else {
+                &original
+            };
+            if action == ReleaseAction::GracefulClose
+                && !can_close_for_eject(engine, device, entry.pid)?
+            {
+                continue;
+            }
+            released_in_pass = true;
+            if release_for_target(engine, &target, entry, action).is_err()
+                && opts.force
+                && entry.risk == RiskLevel::Caution
+                && !entry.is_system_critical
+                && !risk::is_explorer_process(&entry.name)
+            {
+                release_checked(engine, &target, entry, ReleaseAction::ForceTerminate)?;
+            }
+            tried.push(original);
+        }
+
+        if !released_in_pass {
+            if pass == 0 {
+                scan = require_idle(scan_with_activity(engine, &target, 200)?)?;
+            }
+            break;
+        }
+
+        scan = require_idle(scan_with_activity(engine, &target, 200)?)?;
+        if scan.entries.is_empty() {
+            break;
         }
     }
-    if attempted {
-        thread::sleep(Duration::from_millis(350));
-    }
-    let scan = require_idle(scan_with_activity(engine, &target, 250)?)?;
 
-    // 复查通过后再次刷盘并尝试卸载。
-    confirm_eject_group(engine, device, probe_ms)?;
-    match checked_eject(engine, device) {
-        Ok(outcome) => Ok(outcome),
-        Err(UnholdError::Busy { message, .. }) => Err(busy_with_scan(message, scan)),
-        Err(other) => Err(other),
+    // 同一程序可能短暂重新打开设备。只等它自行释放，不向新实例重复发送退出请求。
+    let replacement = |entry: &LockEntry| {
+        !initial_holders.contains(&(entry.pid, entry.started_at))
+            && !initial_holders.contains(&(entry.pid, None))
+            && !tried
+                .iter()
+                .any(|old| old.pid == entry.pid && old.started_at == entry.started_at)
+            && tried.iter().any(|old| {
+                entry
+                    .started_at
+                    .zip(old.started_at)
+                    .is_some_and(|(new, previous)| new > previous)
+                    && entry.same_program(old)
+            })
+    };
+    let attempted = !tried.is_empty();
+    // 即使没有可见占用，桌面服务和内核也可能暂时保留挂载引用。
+    let retry_delays_ms: &[u64] = if attempted {
+        &[0, 200, 350, 500]
+    } else if device.identity.is_some() && scan.entries.is_empty() {
+        &[0, 200, 350]
+    } else {
+        &[0]
+    };
+
+    let mut last_busy: Option<String> = None;
+    for &delay_ms in retry_delays_ms {
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+            scan = require_idle(scan_with_activity(engine, &target, 150)?)?;
+        }
+        let sibling = confirm_eject_group(engine, device, probe_ms)?;
+        if !scan.entries.is_empty() {
+            if scan.entries.iter().all(replacement) {
+                continue;
+            }
+            if delay_ms > 0 {
+                break;
+            }
+        }
+        match checked_eject(engine, device) {
+            Ok(outcome) => return Ok(outcome),
+            Err(UnholdError::Busy { message, .. }) => {
+                if scan.entries.is_empty()
+                    && let Some(sibling) = sibling
+                {
+                    return Err(busy_with_scan(message, sibling));
+                }
+                last_busy = Some(message);
+            }
+            Err(other) => return Err(other),
+        }
     }
+
+    let mut message = last_busy.unwrap_or(busy_reason);
+    if attempted && scan.entries.is_empty() {
+        scan = require_idle(scan_with_activity(engine, &target, 150)?)?;
+        confirm_device(engine, device)?;
+    }
+    if let Some(entry) = scan.entries.iter().find(|e| replacement(e)) {
+        message = format!(
+            "「{}」的新实例（PID {}）仍在占用设备，{message}",
+            entry.name, entry.pid
+        );
+    }
+    Err(busy_with_scan(message, scan))
 }
 
 /// 根据用户输入字符串（盘符如 "E:" / "E" / "E:\" 或路径 / 设备 ID）匹配外置设备
@@ -380,7 +568,8 @@ where
             let fresh;
             let entry = if !released_pids.is_empty() {
                 fresh = require_idle(engine.scan(&target)?)?;
-                let Some(current) = fresh.entries.iter().find(|e| e.same_holder(entry)) else {
+                let Some(current) = fresh.entries.iter().find(|e| e.same_process_holder(entry))
+                else {
                     continue;
                 };
                 current
@@ -451,7 +640,7 @@ pub fn release_checked<E: LockScanner + IoActivityProbe + ProcessReleaser + Devi
     let mut entry = fresh
         .entries
         .into_iter()
-        .find(|e| e.same_holder(expected))
+        .find(|e| e.same_process_holder(expected))
         .ok_or_else(|| {
             UnholdError::NotFound("原进程或占用已变化，无法确认身份，请重新扫描".into())
         })?;
@@ -462,8 +651,24 @@ pub fn release_checked<E: LockScanner + IoActivityProbe + ProcessReleaser + Devi
             "访问权限未知或属于系统关键进程".into(),
         ));
     }
+    if action == ReleaseAction::GracefulClose
+        && office::app_name(&entry).is_some()
+        && (!entry.is_current_user
+            || entry.locked_paths_truncated
+            || expected.locked_paths_truncated
+            || !entry.same_locked_paths(expected)
+            || !entry
+                .locked_paths
+                .iter()
+                .any(|p| office::document_name(p).is_some()))
+    {
+        return Err(UnholdError::PermissionDenied(
+            "无法确认当前用户的文档占用，请切换到编辑器手动处理".into(),
+        ));
+    }
     if action == ReleaseAction::CloseHandleOnly {
         if entry.access_mode != AccessMode::ReadOnly
+            || !entry.same_locked_paths(expected)
             || expected.raw_handles.is_empty()
             || !expected
                 .raw_handles
@@ -494,7 +699,13 @@ fn release_for_target<E: ProcessReleaser>(
         return Err(UnholdError::Unsupported("目标不是文件管理器".into()));
     }
     let mut window = entry.clone();
-    window.locked_paths = target.root_paths();
+    let mut paths = target.root_paths();
+    for p in &entry.locked_paths {
+        if !paths.contains(p) {
+            paths.push(p.clone());
+        }
+    }
+    window.locked_paths = paths;
     engine.release(&window, action)
 }
 

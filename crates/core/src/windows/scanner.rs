@@ -124,7 +124,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
     }
 
     let mut acc_by_pid: HashMap<u32, PidAcc> = HashMap::new();
-    let mut inaccessible_process_count = 0u32;
+    let mut inaccessible_pids = Vec::new();
 
     let timed_out = match target {
         LockTarget::File(path) => {
@@ -147,7 +147,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                     Some(&target_pids),
                     false,
                     &mut acc_by_pid,
-                    &mut inaccessible_process_count,
+                    &mut inaccessible_pids,
                 )?
             } else if is_file_exclusively_unlocked(path) {
                 // 能以独占方式打开说明确实无占用，直接高速返回
@@ -160,7 +160,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                     None,
                     false,
                     &mut acc_by_pid,
-                    &mut inaccessible_process_count,
+                    &mut inaccessible_pids,
                 )?
             }
         }
@@ -174,7 +174,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                 None,
                 true,
                 &mut acc_by_pid,
-                &mut inaccessible_process_count,
+                &mut inaccessible_pids,
             )?
         }
         LockTarget::Multiple(paths) => {
@@ -185,7 +185,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
                 None,
                 include_cwd,
                 &mut acc_by_pid,
-                &mut inaccessible_process_count,
+                &mut inaccessible_pids,
             )?
         }
         LockTarget::Device(_) => scan_handles_and_cwd(
@@ -194,7 +194,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
             None,
             true,
             &mut acc_by_pid,
-            &mut inaccessible_process_count,
+            &mut inaccessible_pids,
         )?,
     };
 
@@ -278,7 +278,8 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
         entries,
         device_write_bps,
         in_flight_io: 0,
-        inaccessible_process_count,
+        inaccessible_process_count: inaccessible_pids.len() as u32,
+        inaccessible_pids,
         scan_duration_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -550,7 +551,7 @@ fn scan_handles_and_cwd(
     only_pids: Option<&HashSet<u32>>,
     include_cwd: bool,
     acc_by_pid: &mut HashMap<u32, PidAcc>,
-    inaccessible_process_count: &mut u32,
+    inaccessible_pids: &mut Vec<u32>,
 ) -> Result<usize, UnholdError> {
     let file_type_idx = file_object_type_index()?;
     let buf = query_system_handles_raw()?;
@@ -601,7 +602,7 @@ fn scan_handles_and_cwd(
         }
         .ok()
         .and_then(OwnedHandle::new) else {
-            *inaccessible_process_count = inaccessible_process_count.saturating_add(1);
+            inaccessible_pids.push(pid);
             continue;
         };
 

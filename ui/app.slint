@@ -70,6 +70,8 @@ export component AppWindow inherits Window {
     in-out property <[DeviceItem]> devices;
     in-out property <string> selected-device-label;
     in-out property <string> selected-device-id: "";
+    in-out property <bool> selected-device-busy: false;
+    in-out property <bool> selected-device-waiting: false;
     in-out property <bool> show-device-locks: false;
     in-out property <[LockRow]> device-lock-rows;
     in-out property <string> device-lock-summary: "";
@@ -108,9 +110,8 @@ export component AppWindow inherits Window {
     callback refresh-devices();
     callback show-device-details(string);
     callback inspect-device(string);
-    callback eject-device(string, bool);
+    callback eject-device(string);
     callback eject-all-devices();
-    callback wait-and-eject-device(string);
     callback cancel-device-task(string);
     callback repair-device(string, bool);
     callback scan-file-path(string);
@@ -129,6 +130,15 @@ export component AppWindow inherits Window {
     callback copy-eject-diagnosis();
     callback dismiss-eject-diagnosis();
     callback release-window(int, int);
+    callback focus-office(int, int);
+    function show-office-exit(pid: int, app: string, batch: int) {
+        root.dialog-mode = 5;
+        root.dialog-pending-pid = pid;
+        root.pending-batch = batch;
+        root.dialog-title = "如何处理 " + app + " 的占用？";
+        root.dialog-detail = "建议先在 " + app + " 中保存并关闭目标文件。\n\n「请求关闭窗口」可能关闭窗口中的所有标签页。编辑器可能不提示保存，恢复会话也不代表修改已写入原文件。\n\n「强制终止」会结束整个进程，其他文档未保存的修改可能丢失。";
+        root.dialog-visible = true;
+    }
     callback release-graceful(int, int);
     callback release-handle(int, int);
     callback release-force-kill(int, int);
@@ -343,7 +353,7 @@ export component AppWindow inherits Window {
                             selected: dev.id == root.selected-device-id;
                             details-clicked(id) => { root.show-device-details(id); }
                             inspect-clicked(id) => { root.inspect-device(id); }
-                            eject-clicked(id) => { root.eject-device(id, true); }
+                            eject-clicked(id) => { root.eject-device(id); }
                             cancel-task-clicked(id) => { root.cancel-device-task(id); }
                             repair-clicked(id, name) => {
                                 root.dialog-mode = 3;
@@ -408,7 +418,7 @@ export component AppWindow inherits Window {
                             if root.eject-diag-device-id != "" : ActionButton {
                                 label: "重新弹出";
                                 primary: true;
-                                clicked => { root.eject-device(root.eject-diag-device-id, true); }
+                                clicked => { root.eject-device(root.eject-diag-device-id); }
                             }
                             ActionButton {
                                 label: "关闭";
@@ -455,10 +465,10 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 0;
                         spacing: 6px;
                         alignment: end;
-                        ActionButton {
-                            label: "重新安全弹出";
+                        if !root.selected-device-busy && (!root.eject-diag-visible || root.eject-diag-device-id != root.selected-device-id) : ActionButton {
+                            label: "安全弹出";
                             primary: true;
-                            clicked => { root.eject-device(root.selected-device-id, true); }
+                            clicked => { root.eject-device(root.selected-device-id); }
                         }
                         ActionButton {
                             label: "收起";
@@ -474,6 +484,7 @@ export component AppWindow inherits Window {
                 LockTable {
                     vertical-stretch: 1;
                     rows: root.device-lock-rows;
+                    release-enabled: !root.selected-device-busy || root.selected-device-waiting;
                     summary-text: root.device-lock-summary;
                     inaccessible-count: root.device-inaccessible-count;
                     is-elevated: root.is-elevated;
@@ -486,6 +497,8 @@ export component AppWindow inherits Window {
                     show-process-properties(pid, batch) => { root.show-process-properties(pid, batch); }
                     toggle-expand(pid, batch) => { root.toggle-lock-row-expand(true, pid, batch); }
                     release-window(pid, batch) => { root.release-window(pid, batch); }
+                    focus-office(pid, batch) => { root.focus-office(pid, batch); }
+                    office-exit-request(pid, app, batch) => { root.show-office-exit(pid, app, batch); }
                     release-graceful(pid, batch) => { root.release-graceful(pid, batch); }
                     release-handle(pid, batch) => { root.release-handle(pid, batch); }
                     release-kill-request(pid, name, risk, batch) => {
@@ -615,6 +628,8 @@ export component AppWindow inherits Window {
                 show-process-properties(pid, batch) => { root.show-process-properties(pid, batch); }
                 toggle-expand(pid, batch) => { root.toggle-lock-row-expand(false, pid, batch); }
                 release-window(pid, batch) => { root.release-window(pid, batch); }
+                focus-office(pid, batch) => { root.focus-office(pid, batch); }
+                office-exit-request(pid, app, batch) => { root.show-office-exit(pid, app, batch); }
                 release-graceful(pid, batch) => { root.release-graceful(pid, batch); }
                 release-handle(pid, batch) => { root.release-handle(pid, batch); }
                 release-kill-request(pid, name, risk, batch) => {
@@ -874,6 +889,10 @@ export component AppWindow inherits Window {
         pending-path: root.dialog-pending-path;
         pending-device-id: root.dialog-pending-device-id;
         cancel => { root.dialog-visible = false; }
+        confirm-graceful(pid) => {
+            root.dialog-visible = false;
+            root.release-graceful(pid, root.pending-batch);
+        }
         confirm-force-kill(pid) => {
             root.dialog-visible = false;
             root.release-force-kill(pid, root.pending-batch);
@@ -881,10 +900,6 @@ export component AppWindow inherits Window {
         confirm-permanent-delete(path) => {
             root.dialog-visible = false;
             root.delete-target-path(path, false);
-        }
-        confirm-wait-and-eject(dev-id) => {
-            root.dialog-visible = false;
-            root.wait-and-eject-device(dev-id);
         }
         confirm-repair-device(dev-id, fast) => {
             root.dialog-visible = false;

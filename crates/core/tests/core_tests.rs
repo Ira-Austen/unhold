@@ -11,15 +11,18 @@ use unhold_core::{SafeEjectOptions, safe_eject_device};
 #[derive(Default)]
 struct MockEngine {
     sibling_write_bps: Option<u64>,
+    sibling_entries: Vec<LockEntry>,
+    other_disk_entries: Option<Vec<LockEntry>>,
     fail_release: bool,
     fail_probe: Option<usize>,
     fail_scan: Option<usize>,
     incomplete_scan: bool,
-    swap_after_scan: bool,
+    swap_after_scan: Option<usize>,
     incomplete_eject: bool,
     probes: AtomicUsize,
     scans: AtomicUsize,
     later_entries: Option<Vec<LockEntry>>,
+    clear_from_scan: Option<usize>,
     later_queue: Option<u64>,
     busy_until_released: AtomicBool,
     active_write_bps: u64,
@@ -27,6 +30,8 @@ struct MockEngine {
     entries: Vec<LockEntry>,
     released_actions: Mutex<Vec<(u32, ReleaseAction)>>,
     eject_calls: AtomicUsize,
+    /// 模拟卸载初期内核/gvfs 挂载引用短暂未归零，前 N 次 eject 返回 Busy 后成功
+    transient_busy_ejects: AtomicUsize,
 }
 
 impl MockEngine {
@@ -52,7 +57,10 @@ impl MockEngine {
 impl unhold_core::traits::DeviceProvider for MockEngine {
     fn list_removable_devices(&self) -> Result<Vec<RemovableDevice>, UnholdError> {
         let mut device = Self::sample_device();
-        if self.swap_after_scan && self.scans.load(Ordering::SeqCst) > 0 {
+        if self
+            .swap_after_scan
+            .is_some_and(|n| self.scans.load(Ordering::SeqCst) >= n)
+        {
             device.identity = Some("replacement".into());
         }
         if self.sibling_write_bps.is_some() {
@@ -61,6 +69,14 @@ impl unhold_core::traits::DeviceProvider for MockEngine {
             sibling.display_name = "TEST USB (F:)".into();
             sibling.mount_points = vec![PathBuf::from(r"F:\")];
             return Ok(vec![device, sibling]);
+        }
+        if self.other_disk_entries.is_some() {
+            let mut other = device.clone();
+            other.id = "G:".into();
+            other.display_name = "OTHER (G:)".into();
+            other.block_device = Some(r"\\.\PhysicalDrive10".into());
+            other.mount_points = vec![PathBuf::from(r"G:\")];
+            return Ok(vec![device, other]);
         }
         Ok(vec![device])
     }
@@ -74,7 +90,16 @@ impl LockScanner for MockEngine {
         }
         Ok(ScanResult {
             target: target.display_label(),
-            entries: if index > 0 {
+            entries: if let (LockTarget::Multiple(paths), Some(entries)) =
+                (target, &self.other_disk_entries)
+            {
+                assert_eq!(paths, &[PathBuf::from(r"G:\")]);
+                entries.clone()
+            } else if matches!(target, LockTarget::Device(d) if d.id == "F:") {
+                self.sibling_entries.clone()
+            } else if self.clear_from_scan.is_some_and(|n| index >= n) {
+                vec![]
+            } else if index > 0 {
                 self.later_entries.as_ref().unwrap_or(&self.entries).clone()
             } else {
                 self.entries.clone()
@@ -85,6 +110,7 @@ impl LockScanner for MockEngine {
             device_write_bps: 0,
             in_flight_io: 0,
             inaccessible_process_count: 0,
+            inaccessible_pids: vec![],
             scan_duration_ms: 12,
         })
     }
@@ -133,8 +159,9 @@ impl ProcessReleaser for MockEngine {
 
 impl VolumeEjector for MockEngine {
     fn flush_and_eject(&self, device: &RemovableDevice) -> Result<EjectOutcome, UnholdError> {
-        self.eject_calls.fetch_add(1, Ordering::SeqCst);
-        if self.busy_until_released.load(Ordering::SeqCst) {
+        let call_num = self.eject_calls.fetch_add(1, Ordering::SeqCst);
+        let transient = self.transient_busy_ejects.load(Ordering::SeqCst);
+        if self.busy_until_released.load(Ordering::SeqCst) || call_num < transient {
             return Err(UnholdError::Busy {
                 message: "device busy".into(),
                 scan: None,
@@ -187,8 +214,30 @@ fn sibling_write_or_incomplete_probe_stops_whole_disk_before_eject() {
 }
 
 #[test]
+fn busy_sibling_reports_its_own_holders_without_releasing_them_as_primary() {
+    let mut entry = mock_busy(AccessMode::ReadOnly).entries.remove(0);
+    entry.locked_paths = vec![PathBuf::from(r"F:\doc")];
+    let engine = MockEngine {
+        sibling_write_bps: Some(0),
+        sibling_entries: vec![entry.clone()],
+        busy_until_released: AtomicBool::new(true),
+        ..Default::default()
+    };
+    let Err(UnholdError::Busy {
+        scan: Some(scan), ..
+    }) = auto_eject(&engine)
+    else {
+        panic!("应返回同一物理盘上仍有占用的分区");
+    };
+    assert_eq!(scan.target, "TEST USB (F:)");
+    assert_eq!(scan.entries, vec![entry]);
+    assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 1);
+    assert!(engine.released_actions.lock().unwrap().is_empty());
+}
+
+#[test]
 fn multiple_volumes_recheck_the_primary_and_stop_on_media_change() {
-    for (active_write_bps, swap_after_scan, exit_code) in [(128, false, 3), (0, true, 5)] {
+    for (active_write_bps, swap_after_scan, exit_code) in [(128, None, 3), (0, Some(1), 5)] {
         let engine = MockEngine {
             sibling_write_bps: Some(0),
             active_write_bps,
@@ -228,8 +277,34 @@ fn busy_without_visible_holders_preserves_the_system_reason() {
         assert!(scan.entries.is_empty());
         assert_eq!(
             engine.eject_calls.load(Ordering::SeqCst),
-            if release_safe { 2 } else { 1 }
+            if release_safe { 4 } else { 1 }
         );
+    }
+}
+
+#[test]
+fn transient_busy_without_visible_holders_retries_without_releasing_processes() {
+    let engine = MockEngine {
+        transient_busy_ejects: AtomicUsize::new(2),
+        ..Default::default()
+    };
+    assert!(auto_eject(&engine).unwrap().powered_off);
+    assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 3);
+    assert!(engine.released_actions.lock().unwrap().is_empty());
+}
+
+#[test]
+fn retry_without_visible_holders_rechecks_medium_and_activity() {
+    for (swap_after_scan, fail_probe) in [(Some(3), None), (None, Some(2))] {
+        let engine = MockEngine {
+            transient_busy_ejects: AtomicUsize::new(2),
+            swap_after_scan,
+            fail_probe,
+            ..Default::default()
+        };
+        assert!(auto_eject(&engine).is_err());
+        assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 2);
+        assert!(engine.released_actions.lock().unwrap().is_empty());
     }
 }
 
@@ -485,9 +560,26 @@ fn device_sample_populates_scan_even_without_process_writes() {
 #[test]
 fn replacing_medium_during_scan_stops_before_release() {
     let mut engine = mock_busy(AccessMode::ReadOnly);
-    engine.swap_after_scan = true;
+    engine.swap_after_scan = Some(1);
     assert_eq!(auto_eject(&engine).unwrap_err().exit_code(), 5);
     assert!(engine.released_actions.lock().unwrap().is_empty());
+    assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn replacing_medium_between_release_passes_spares_new_holder() {
+    let mut engine = mock_busy(AccessMode::ReadOnly);
+    engine.swap_after_scan = Some(2);
+    let mut other = engine.entries[0].clone();
+    other.pid = 5678;
+    other.name = "other".into();
+    engine.later_entries = Some(vec![other]);
+
+    assert!(matches!(auto_eject(&engine), Err(UnholdError::NotFound(_))));
+    assert_eq!(
+        *engine.released_actions.lock().unwrap(),
+        vec![(1234, ReleaseAction::GracefulClose)]
+    );
     assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -506,6 +598,91 @@ fn failed_scan_blocks_retry_and_incomplete_eject_is_not_success() {
             ..Default::default()
         })
         .is_err()
+    );
+}
+
+#[test]
+fn document_editors_are_never_closed_by_automatic_eject() {
+    for (name, exe, app) in [
+        ("wps", None, "WPS"),
+        ("ET.EXE", None, "WPS"),
+        ("wpp", None, "WPS"),
+        (
+            "worker",
+            Some("/opt/kingsoft/wps-office/office6/wps"),
+            "WPS",
+        ),
+        ("winword.exe", None, "Word"),
+        ("EXCEL", None, "Excel"),
+        ("POWERPNT.EXE", None, "PowerPoint"),
+        ("soffice.bin", None, "LibreOffice"),
+        ("Notepad.EXE", None, "记事本"),
+        ("notepad++.exe", None, "Notepad++"),
+        ("deepin-editor", None, "文本编辑器"),
+        ("worker", Some("/usr/bin/deepin-editor"), "文本编辑器"),
+        ("gnome-text-edit", None, "文本编辑器"),
+        ("gedit", None, "gedit"),
+        ("Code.exe", None, "VS Code"),
+    ] {
+        for mode in [AccessMode::ReadOnly, AccessMode::Write] {
+            let mut engine = mock_busy(mode);
+            engine.entries[0].name = name.into();
+            engine.entries[0].exe_path = exe.map(PathBuf::from);
+            assert_eq!(unhold_core::office::app_name(&engine.entries[0]), Some(app));
+            assert_eq!(
+                unhold_core::risk::recommended_action(&engine.entries[0]),
+                None
+            );
+            let result = safe_eject_device(
+                &engine,
+                &MockEngine::sample_device(),
+                SafeEjectOptions {
+                    release_safe: true,
+                    force: true,
+                    probe_ms: 1,
+                },
+            );
+            assert!(
+                matches!(result, Err(UnholdError::Busy { scan: Some(s), .. })
+                if s.entries == engine.entries)
+            );
+            assert!(engine.released_actions.lock().unwrap().is_empty());
+            assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[test]
+fn office_protection_does_not_block_release_of_other_programs() {
+    let mut engine = mock_busy(AccessMode::ReadOnly);
+    let mut wps = engine.entries[0].clone();
+    wps.name = "wps.exe".into();
+    wps.pid = 2000;
+    engine.entries.push(wps.clone());
+    engine.later_entries = Some(vec![wps]);
+    engine.transient_busy_ejects = AtomicUsize::new(5);
+    assert!(matches!(auto_eject(&engine), Err(UnholdError::Busy { .. })));
+    assert_eq!(
+        *engine.released_actions.lock().unwrap(),
+        [(1234, ReleaseAction::GracefulClose)]
+    );
+}
+
+#[test]
+fn automatic_eject_spares_programs_using_another_external_disk() {
+    let mut engine = mock_busy(AccessMode::ReadOnly);
+    let mut other = mock_busy(AccessMode::Write).entries.remove(0);
+    other.locked_paths = vec![PathBuf::from(r"G:\copy")];
+    engine.other_disk_entries = Some(vec![other.clone()]);
+    assert!(matches!(auto_eject(&engine), Err(UnholdError::Busy { .. })));
+    assert!(engine.released_actions.lock().unwrap().is_empty());
+
+    other.pid += 1;
+    engine.other_disk_entries = Some(vec![other]);
+    assert!(auto_eject(&engine).is_ok());
+    assert_eq!(
+        *engine.released_actions.lock().unwrap(),
+        [(1234, ReleaseAction::GracefulClose)]
     );
 }
 
@@ -580,6 +757,12 @@ fn deletion_requires_successful_release_and_clean_rescan() {
     let file = std::env::temp_dir().join(format!("unhold-delete-test-{}", std::process::id()));
     std::fs::File::create_new(&file).unwrap();
     for trash in [true, false] {
+        let mut editor = mock_busy(AccessMode::ReadOnly);
+        editor.entries[0].name = "deepin-editor".into();
+        editor.entries[0].locked_paths = vec![file.clone()];
+        assert!(safe_delete_path(&editor, &file, trash, true).is_err());
+        assert!(editor.released_actions.get_mut().unwrap().is_empty());
+        assert!(file.exists());
         let mut failed = mock_busy(AccessMode::ReadOnly);
         failed.fail_scan = Some(1);
         assert!(safe_delete_path(&failed, &file, trash, true).is_err());
@@ -625,9 +808,65 @@ fn drive_shorthand_never_expands_a_file_or_directory() {
 }
 
 #[test]
-fn manual_release_rechecks_process_target_and_activity() {
+fn manual_release_rechecks_ownership_from_the_callers_perspective() {
+    let target = LockTarget::Device(MockEngine::sample_device());
+    for action in [ReleaseAction::GracefulClose, ReleaseAction::ForceTerminate] {
+        let mut engine = mock_busy(AccessMode::ReadOnly);
+        engine.entries[0].user = Some("uid:1000".into());
+        let mut elevated = engine.entries[0].clone();
+        elevated.is_current_user = false;
+        unhold_core::release_checked(&engine, &target, &elevated, action).unwrap();
+        assert_eq!(
+            *engine.released_actions.lock().unwrap(),
+            vec![(1234, action)]
+        );
+        assert!(!elevated.same_process_holder(&engine.entries[0]));
+        elevated.user = Some("uid:1001".into());
+        assert!(!engine.entries[0].same_process_holder(&elevated));
+        for user in [None, Some("uid:unknown"), Some("S-1-5-18")] {
+            elevated.user = user.map(String::from);
+            engine.entries[0].user.clone_from(&elevated.user);
+            assert!(!engine.entries[0].same_process_holder(&elevated));
+        }
+    }
+}
+
+#[test]
+fn manual_editor_close_rechecks_document_paths_and_owner() {
     let target = LockTarget::Device(MockEngine::sample_device());
     for case in 0..6 {
+        let mut engine = mock_busy(AccessMode::ReadOnly);
+        engine.entries[0].name = "deepin-editor".into();
+        engine.entries[0].locked_paths = vec!["/disk/a.txt".into()];
+        let mut expected = engine.entries[0].clone();
+        match case {
+            0 => engine.entries[0].locked_paths = vec!["/disk/b.txt".into()],
+            1 => engine.entries[0].locked_paths_truncated = true,
+            2 => expected.locked_paths_truncated = true,
+            3 => {
+                expected.is_current_user = false;
+                engine.entries[0].is_current_user = false;
+            }
+            4 => {
+                expected.locked_paths.clear();
+                engine.entries[0].locked_paths.clear();
+            }
+            _ => {}
+        }
+        let result =
+            unhold_core::release_checked(&engine, &target, &expected, ReleaseAction::GracefulClose);
+        assert_eq!(result.is_ok(), case == 5);
+        assert_eq!(
+            engine.released_actions.lock().unwrap().len(),
+            usize::from(case == 5)
+        );
+    }
+}
+
+#[test]
+fn manual_release_rechecks_process_target_and_activity() {
+    let target = LockTarget::Device(MockEngine::sample_device());
+    for case in 0..7 {
         let mut engine = mock_busy(AccessMode::ReadOnly);
         let expected = engine.entries[0].clone();
         match case {
@@ -636,6 +875,7 @@ fn manual_release_rechecks_process_target_and_activity() {
             2 => engine.active_write_bps = 1000,
             3 => engine.entries[0].raw_handles.clear(),
             4 => engine.entries[0].locked_paths = vec![PathBuf::from("other.txt")],
+            5 => engine.entries[0].raw_handles = vec![2],
             _ => engine.entries[0].access_mode = AccessMode::Write,
         }
         let result = unhold_core::release_checked(
@@ -647,6 +887,32 @@ fn manual_release_rechecks_process_target_and_activity() {
         assert!(result.is_err());
         assert!(engine.released_actions.lock().unwrap().is_empty());
     }
+
+    // 同一进程在同目标下动态切换占用文件时，优雅退出/强制结束不应误报“身份已变化”
+    let mut engine = mock_busy(AccessMode::ReadOnly);
+    let expected = engine.entries[0].clone();
+    engine.entries[0].locked_paths = vec![PathBuf::from(r"E:\other.txt")];
+    assert!(
+        unhold_core::release_checked(&engine, &target, &expected, ReleaseAction::GracefulClose)
+            .is_ok()
+    );
+    assert_eq!(
+        *engine.released_actions.lock().unwrap(),
+        vec![(1234, ReleaseAction::GracefulClose)]
+    );
+
+    // 但 PID 复用（started_at 变化）或静默升级为 Write 时仍必须拦截
+    let mut reused = mock_busy(AccessMode::ReadOnly);
+    reused.entries[0].started_at = Some(99);
+    assert!(
+        unhold_core::release_checked(&reused, &target, &expected, ReleaseAction::GracefulClose)
+            .is_err()
+    );
+    let escalated = mock_busy(AccessMode::Write);
+    assert!(
+        unhold_core::release_checked(&escalated, &target, &expected, ReleaseAction::GracefulClose)
+            .is_err()
+    );
 }
 
 #[test]
@@ -687,6 +953,122 @@ fn unavailable_sampling_keeps_evidence_and_disallows_automatic_release() {
     assert_eq!(scan.entries[0].write_bytes_per_sec, 4096);
     assert_eq!(scan.rate_label(), "未知");
     assert!(scan.has_active_write());
+}
+
+#[test]
+fn safe_eject_waits_for_reopened_files_without_releasing_the_new_instance() {
+    for clear_from_scan in [Some(3), None] {
+        let mut engine = mock_busy(AccessMode::ReadOnly);
+        let mut replacement = engine.entries[0].clone();
+        replacement.pid = 5678;
+        replacement.started_at = Some(100);
+        engine.later_entries = Some(vec![replacement]);
+        engine.clear_from_scan = clear_from_scan;
+        let result = auto_eject(&engine);
+        if clear_from_scan.is_some() {
+            assert!(result.unwrap().powered_off);
+            assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 2);
+        } else {
+            let UnholdError::Busy { message, scan } = result.unwrap_err() else {
+                panic!("持续占用时必须保留失败原因");
+            };
+            assert!(message.contains("PID 5678"));
+            assert_eq!(scan.unwrap().entries[0].pid, 5678);
+            assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(
+            *engine.released_actions.lock().unwrap(),
+            vec![(1234, ReleaseAction::GracefulClose)]
+        );
+    }
+}
+
+#[test]
+fn safe_eject_does_not_label_older_or_other_users_holders_as_restarts() {
+    for (started_at, own) in [(Some(20), true), (Some(100), false), (None, true)] {
+        let mut engine = mock_busy(AccessMode::ReadOnly);
+        engine.transient_busy_ejects.store(10, Ordering::SeqCst);
+        engine.later_entries = Some(vec![LockEntry {
+            pid: 5678,
+            started_at,
+            is_current_user: own,
+            user: (!own).then(|| "uid:1001".into()),
+            ..engine.entries[0].clone()
+        }]);
+        let Err(UnholdError::Busy { message, .. }) = auto_eject(&engine) else {
+            panic!("其他占用应保留设备忙的提示");
+        };
+        assert!(!message.contains("新实例"));
+        assert_eq!(engine.released_actions.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn safe_eject_stops_if_medium_or_activity_is_uncertain_during_restart_wait() {
+    for (swap_after_scan, fail_probe) in [(Some(3), None), (None, Some(2))] {
+        let mut engine = mock_busy(AccessMode::ReadOnly);
+        engine.later_entries = Some(vec![LockEntry {
+            pid: 5678,
+            started_at: Some(100),
+            ..engine.entries[0].clone()
+        }]);
+        engine.clear_from_scan = Some(2);
+        engine.swap_after_scan = swap_after_scan;
+        engine.fail_probe = fail_probe;
+        let err = auto_eject(&engine).unwrap_err();
+        if swap_after_scan.is_some() {
+            assert!(matches!(err, UnholdError::NotFound(_)));
+        } else {
+            assert!(
+                matches!(err, UnholdError::Busy { message, .. } if message.contains("模拟采样失败"))
+            );
+        }
+        assert_eq!(engine.scans.load(Ordering::SeqCst), 3);
+        assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.released_actions.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn safe_eject_releases_parent_before_child_and_retries_transient_unmount_busy() {
+    let parent = LockEntry {
+        pid: 3000,
+        started_at: Some(10),
+        ppid: Some(1),
+        name: "app_main".into(),
+        exe_path: None,
+        user: None,
+        is_current_user: true,
+        is_system_critical: false,
+        access_mode: AccessMode::ReadOnly,
+        risk: RiskLevel::Safe,
+        write_bytes_per_sec: 0,
+        locked_paths: vec![PathBuf::from(r"E:\a.txt")],
+        locked_paths_truncated: false,
+        raw_handles: vec![],
+    };
+    let mut child = parent.clone();
+    child.pid = 2000; // 刻意给子进程更小 PID，验证不会按 PID 升序先杀子进程
+    child.ppid = Some(3000);
+    child.name = "app_worker".into();
+
+    let engine = MockEngine {
+        busy_until_released: AtomicBool::new(true),
+        entries: vec![child, parent],
+        // 第 1 轮扫描返回 [child, parent]，后续扫描模拟释放后挂载点已空闲
+        later_entries: Some(vec![]),
+        // 前 3 次 eject 返回 Busy（首次 + 释放后第 1 次 + 第 2 次短退避），第 4 次成功
+        transient_busy_ejects: AtomicUsize::new(3),
+        ..Default::default()
+    };
+
+    let outcome = auto_eject(&engine).expect("释放后短暂卸载遇阻应自动退避重试并成功弹出");
+    assert!(outcome.powered_off);
+    assert_eq!(
+        *engine.released_actions.lock().unwrap(),
+        vec![(3000, ReleaseAction::GracefulClose)]
+    );
+    assert_eq!(engine.eject_calls.load(Ordering::SeqCst), 4);
 }
 
 #[cfg(windows)]

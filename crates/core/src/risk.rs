@@ -30,6 +30,7 @@ const SYSTEM_CRITICAL_NAMES: &[&str] = &[
     "udevd",
     "systemd-udevd",
     "systemd-journald",
+    "systemd-journal", // /proc/<pid>/comm 15 字节截断
     "polkitd",
     "xorg",
     "xwayland",
@@ -38,9 +39,11 @@ const SYSTEM_CRITICAL_NAMES: &[&str] = &[
     "dde-desktop",
     "dde-dock",
     "dde-session-daemon",
+    "dde-session-dae", // /proc/<pid>/comm 15 字节截断
     "ukui-panel",
     "ukui-session",
     "peony-qt-desktop",
+    "peony-qt-deskto", // /proc/<pid>/comm 15 字节截断
 ];
 
 /// 文件管理器进程名（可通过关窗而非强杀释放）
@@ -63,6 +66,20 @@ pub fn is_system_critical_process(name: &str, pid: u32) -> bool {
     }
     let lower = name.trim().to_ascii_lowercase();
     SYSTEM_CRITICAL_NAMES.contains(&lower.as_str())
+}
+
+pub fn is_system_critical_with_exe(
+    name: &str,
+    exe_path: Option<&std::path::Path>,
+    pid: u32,
+) -> bool {
+    if is_system_critical_process(name, pid) {
+        return true;
+    }
+    exe_path
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| is_system_critical_process(n, pid))
 }
 
 pub fn is_explorer_process(name: &str) -> bool {
@@ -98,8 +115,9 @@ pub fn recommended_action(entry: &LockEntry) -> Option<ReleaseAction> {
         || entry.access_mode == AccessMode::Unknown
         || entry.started_at.is_none()
         || !entry.is_current_user
+        // 磁盘空闲时，编辑器也可能保有尚未保存的其他文档。
+        || crate::office::app_name(entry).is_some()
     {
-        // 活跃写入期间禁止推荐自动释放
         return None;
     }
     if is_explorer_process(&entry.name) {

@@ -64,6 +64,7 @@ component InlinePathAction inherits Rectangle {
 export component LockTable inherits Rectangle {
     in property <[LockRow]> rows;
     in property <string> summary-text;
+    in property <bool> release-enabled: true;
     in property <int> inaccessible-count: 0;
     in property <bool> is-elevated: false;
     in property <bool> supports-file-properties: false;
@@ -79,6 +80,8 @@ export component LockTable inherits Rectangle {
     callback show-process-properties(int, int);
     callback toggle-expand(int, int);
     callback release-window(int, int);
+    callback focus-office(int, int);
+    callback office-exit-request(int, string, int);
     callback release-graceful(int, int);
     callback release-handle(int, int);
     callback release-kill-request(int, string, int, int);
@@ -390,7 +393,7 @@ export component LockTable inherits Rectangle {
                                         min-width: 0px;
 
                                         Text {
-                                            text: (row.depth > 0 ? "└ " : "") + row.name;
+                                            text: (row.depth > 0 ? "└ " : "") + (row.document-name != "" ? row.document-name : row.name);
                                             color: Theme.text-primary;
                                             font-size: 14px;
                                             font-weight: 700;
@@ -402,7 +405,7 @@ export component LockTable inherits Rectangle {
                                         }
 
                                         Text {
-                                            text: "PID " + row.pid + " · " + row.access-label
+                                            text: (row.document-name != "" ? row.name + " · " : "") + "PID " + row.pid + " · " + row.access-label
                                                 + (row.write-rate-text != "" ? " · " + row.write-rate-text : "");
                                             color: row.risk-level == 2 ? Theme.danger-fg : Theme.text-muted;
                                             font-size: 12px;
@@ -463,31 +466,45 @@ export component LockTable inherits Rectangle {
                                         spacing: 6px;
                                         alignment: end;
 
-                                        if row.is-explorer : ActionButton {
+                                        if row.office-app != "" : ActionButton {
+                                            label: "切换到 " + row.office-app;
+                                            primary: true;
+                                            enabled: row.can-focus;
+                                            clicked => { root.focus-office(row.pid, row.process-batch); }
+                                        }
+
+                                        if row.office-app != "" && !row.is-critical : ActionButton {
+                                            label: "退出选项…";
+                                            subtle: true;
+                                            enabled: root.release-enabled && row.can-release && row.risk-level < 2;
+                                            clicked => { root.office-exit-request(row.pid, row.office-app, row.batch); }
+                                        }
+
+                                        if row.is-explorer && row.office-app == "" : ActionButton {
                                             label: "关闭窗口";
                                             primary: true;
-                                            enabled: row.can-release && row.risk-level < 2;
+                                            enabled: root.release-enabled && row.can-release && row.risk-level < 2;
                                             clicked => { root.release-window(row.pid, row.batch); }
                                         }
 
-                                        if !row.is-explorer && !row.is-critical : ActionButton {
+                                        if !row.is-explorer && row.office-app == "" && !row.is-critical : ActionButton {
                                             label: "优雅退出";
-                                            enabled: row.can-release && row.risk-level < 2;
-                                            clicked => { root.release-graceful(row.pid, row.batch); }
+                                            enabled: root.release-enabled && row.can-release && row.risk-level < 2;
+                                            clicked => { root.release-graceful(row.pid, row.process-batch); }
                                         }
 
-                                        if row.has-handles && row.risk-level == 0 : ActionButton {
+                                        if row.office-app == "" && row.has-handles && row.risk-level == 0 : ActionButton {
                                             label: "断开句柄";
-                                            enabled: row.can-release && row.risk-level < 2;
+                                            enabled: root.release-enabled && row.can-release && row.risk-level < 2;
                                             clicked => { root.release-handle(row.pid, row.batch); }
                                         }
 
-                                        if !row.is-critical : ActionButton {
+                                        if row.office-app == "" && !row.is-critical : ActionButton {
                                             label: "强制结束";
                                             danger: true;
                                             subtle: true;
-                                            enabled: row.can-release && row.risk-level < 2;
-                                            clicked => { root.release-kill-request(row.pid, row.name, row.risk-level, row.batch); }
+                                            enabled: root.release-enabled && row.can-release && row.risk-level < 2;
+                                            clicked => { root.release-kill-request(row.pid, row.name, row.risk-level, row.process-batch); }
                                         }
                                     }
                                 }

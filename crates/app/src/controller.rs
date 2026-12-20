@@ -1,8 +1,8 @@
 use crate::settings::{AppSettings, ThemeMode};
 use crate::system;
-use crate::tray::TrayHandle;
+use crate::tray::{TrayCommand, TrayDevice, TrayHandle};
 use crate::{AppWindow, DeviceItem, LockRow};
-use slint::{Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,9 +12,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use unhold_core::model::{
-    AccessMode, DeviceKind, IoProbeSample, LockEntry, LockTarget, ReleaseAction, RemovableDevice,
-    RiskLevel, ScanResult, UnholdError, format_bytes, format_rate,
+    AccessMode, DeviceKind, EjectOutcome, IoProbeSample, LockEntry, LockTarget, ReleaseAction,
+    RemovableDevice, RiskLevel, ScanResult, UnholdError, format_bytes, format_rate,
 };
+use unhold_core::office;
 use unhold_core::risk::{build_process_tree, is_explorer_process};
 use unhold_core::traits::{DeviceProvider, DiskRepairer, IoActivityProbe, VolumeEjector};
 use unhold_core::{
@@ -23,14 +24,20 @@ use unhold_core::{
 };
 
 const REFRESH_WRITING: Duration = Duration::from_millis(1000);
-const REFRESH_OCCUPIED: Duration = Duration::from_millis(2000);
-const REFRESH_IDLE_SHORT: Duration = Duration::from_millis(3000);
-const REFRESH_IDLE_LONG: Duration = Duration::from_millis(5000);
+const REFRESH_OCCUPIED: Duration = Duration::from_millis(1200);
+const REFRESH_LOCKS_IDLE_SHORT: Duration = Duration::from_millis(1500);
+const REFRESH_LOCKS_IDLE_LONG: Duration = Duration::from_millis(2000);
+const REFRESH_IDLE_SHORT: Duration = Duration::from_millis(2500);
+const REFRESH_IDLE_LONG: Duration = Duration::from_millis(4000);
 const MAX_DIAGNOSTIC_EVENTS: usize = 32;
+const RESPAWN_WINDOW: Duration = Duration::from_secs(60);
+const EJECT_WAIT_LIMIT: Duration = Duration::from_secs(600);
+const HOLDER_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 fn compute_refresh_interval(
     is_writing_or_busy: bool,
     has_holders: bool,
+    locks_visible: bool,
     consecutive_idle: &mut u32,
 ) -> Duration {
     if is_writing_or_busy {
@@ -41,7 +48,13 @@ fn compute_refresh_interval(
         REFRESH_OCCUPIED
     } else {
         *consecutive_idle = consecutive_idle.saturating_add(1);
-        if *consecutive_idle <= 3 {
+        if locks_visible {
+            if *consecutive_idle <= 3 {
+                REFRESH_LOCKS_IDLE_SHORT
+            } else {
+                REFRESH_LOCKS_IDLE_LONG
+            }
+        } else if *consecutive_idle <= 3 {
             REFRESH_IDLE_SHORT
         } else {
             REFRESH_IDLE_LONG
@@ -176,29 +189,28 @@ fn sync_model_by<T: Clone + 'static>(
     eq: impl Fn(&T, &T) -> bool,
     assign: impl FnOnce(ModelRc<T>),
 ) {
-    if current.row_count() == next.len() {
-        let mut changed = false;
-        for (idx, item) in next.iter().enumerate() {
-            if !current.row_data(idx).as_ref().is_some_and(|c| eq(c, item)) {
-                changed = true;
-                break;
+    let len = current.row_count();
+    if let Some(model) = current.as_any().downcast_ref::<VecModel<T>>() {
+        // 增减占用进程时复用列表，避免整个滚动区域重建。
+        for idx in (next.len()..len).rev() {
+            model.remove(idx);
+        }
+        for (idx, item) in next.into_iter().enumerate() {
+            if idx >= len {
+                model.push(item);
+            } else if !model.row_data(idx).as_ref().is_some_and(|c| eq(c, &item)) {
+                model.set_row_data(idx, item);
             }
         }
-        if !changed {
-            return;
-        }
-        if let Some(vec_model) = current.as_any().downcast_ref::<VecModel<T>>() {
-            for (idx, item) in next.into_iter().enumerate() {
-                if !vec_model
-                    .row_data(idx)
-                    .as_ref()
-                    .is_some_and(|c| eq(c, &item))
-                {
-                    vec_model.set_row_data(idx, item);
-                }
-            }
-            return;
-        }
+        return;
+    }
+    if len == next.len()
+        && next
+            .iter()
+            .enumerate()
+            .all(|(i, item)| current.row_data(i).as_ref().is_some_and(|c| eq(c, item)))
+    {
+        return;
     }
     assign(ModelRc::from(Rc::new(VecModel::from(next))));
 }
@@ -210,6 +222,7 @@ fn string_model_eq(a: &ModelRc<SharedString>, b: &ModelRc<SharedString>) -> bool
 fn lock_row_eq(a: &LockRow, b: &LockRow) -> bool {
     a.pid == b.pid
         && a.batch == b.batch
+        && a.process_batch == b.process_batch
         && a.has_exe_path == b.has_exe_path
         && a.can_release == b.can_release
         && a.ppid_text == b.ppid_text
@@ -224,6 +237,9 @@ fn lock_row_eq(a: &LockRow, b: &LockRow) -> bool {
         && a.locked_paths_truncated == b.locked_paths_truncated
         && a.expanded == b.expanded
         && a.is_explorer == b.is_explorer
+        && a.office_app == b.office_app
+        && a.document_name == b.document_name
+        && a.can_focus == b.can_focus
         && a.is_critical == b.is_critical
         && a.has_handles == b.has_handles
         && string_model_eq(&a.locked_paths, &b.locked_paths)
@@ -248,10 +264,16 @@ fn build_eject_diagnosis(dev: &RemovableDevice, err: &UnholdError) -> EjectDiagn
                         "建议：请检查设备连接后重新扫描，确认无写入再重试弹出。".to_string(),
                         Some(scan),
                     )
+                } else if let Some(app) = office_holder(scan) {
+                    (
+                        format!("{app} 仍在使用此设备"),
+                        "请保存并关闭此设备上的相关文档，确认占用解除后再重试弹出。".to_string(),
+                        Some(scan),
+                    )
                 } else if !scan.entries.is_empty() {
                     (
                         format!("原因：仍有 {} 个程序占用设备", scan.entries.len()),
-                        "建议：保存文档并关闭下方列表中的占用窗口或程序后，点击「重新弹出」。"
+                        "若进程反复出现，请保存工作并关闭相关窗口或等待后台任务完成，再重新弹出。"
                             .to_string(),
                         Some(scan),
                     )
@@ -291,7 +313,7 @@ fn build_eject_diagnosis(dev: &RemovableDevice, err: &UnholdError) -> EjectDiagn
                 format_rate(*write_bps),
                 in_flight_io
             ),
-            "建议：请等待传输完成，或选择「等待写入完成后自动弹出」。".to_string(),
+            "请确认同一设备上的传输均已结束，再重试安全弹出。".to_string(),
             scan.as_deref(),
         ),
         UnholdError::PermissionDenied(msg) => (
@@ -353,6 +375,14 @@ fn build_eject_diagnosis(dev: &RemovableDevice, err: &UnholdError) -> EjectDiagn
     }
 }
 
+fn sync_devices(ui: &AppWindow, items: Vec<DeviceItem>) {
+    let key = ui.get_selected_device_id();
+    let selected = items.iter().find(|d| d.id == key);
+    ui.set_selected_device_busy(selected.is_some_and(|d| d.busy));
+    ui.set_selected_device_waiting(selected.is_some_and(|d| d.cancellable));
+    sync_model(&ui.get_devices(), items, |model| ui.set_devices(model));
+}
+
 fn device_key(device: &RemovableDevice) -> String {
     let fallback = device
         .identity
@@ -362,6 +392,70 @@ fn device_key(device: &RemovableDevice) -> String {
         "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         device.id, device.block_device, device.identity, device.mount_points, device.kind, fallback
     )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitStep {
+    Writing,
+    Flush,
+    ConfirmIdle,
+    Holders(u64),
+    Office(&'static str),
+    TimedOut,
+    Ready,
+}
+
+fn office_holder(scan: &ScanResult) -> Option<&'static str> {
+    scan.entries
+        .iter()
+        .filter(|e| e.access_mode != AccessMode::WorkingDir)
+        .find_map(office::app_name)
+}
+
+struct EjectWait {
+    needs_flush: bool,
+    quiet_samples_needed: u8,
+    holders_since: Option<Instant>,
+}
+
+impl EjectWait {
+    fn new(writing: bool) -> Self {
+        Self {
+            needs_flush: writing,
+            quiet_samples_needed: if writing { 2 } else { 0 },
+            holders_since: None,
+        }
+    }
+
+    fn observe(&mut self, scan: &ScanResult, allow_release: bool, now: Instant) -> WaitStep {
+        if scan.has_active_write() {
+            *self = Self::new(true);
+            return WaitStep::Writing;
+        }
+        if self.needs_flush {
+            self.needs_flush = false;
+            return WaitStep::Flush;
+        }
+        if let Some(app) = office_holder(scan) {
+            // 另存或替换文档时句柄可能短暂消失，连续两次未再检测到才继续。
+            self.quiet_samples_needed = 2;
+            self.holders_since = None;
+            return WaitStep::Office(app);
+        }
+        self.quiet_samples_needed = self.quiet_samples_needed.saturating_sub(1);
+        if self.quiet_samples_needed > 0 {
+            return WaitStep::ConfirmIdle;
+        }
+        if !scan.entries.is_empty() && (!allow_release || has_possible_writer(scan)) {
+            let since = *self.holders_since.get_or_insert(now);
+            let elapsed = now.duration_since(since);
+            if elapsed >= HOLDER_WAIT_LIMIT {
+                return WaitStep::TimedOut;
+            }
+            return WaitStep::Holders(HOLDER_WAIT_LIMIT.as_secs() - elapsed.as_secs());
+        }
+        WaitStep::Ready
+    }
 }
 
 struct BusyTask {
@@ -377,6 +471,34 @@ struct DeviceState {
 }
 
 impl DeviceState {
+    fn allows_manual_release(&self, dev: &RemovableDevice) -> bool {
+        self.busy
+            .get(dev.operation_key())
+            .is_none_or(|task| task.cancel.is_some())
+    }
+
+    // 诊断只带展示名称，须先核对原介质，再在同一物理盘内唯一定位分区。
+    fn scanned_volume(&self, dev: &RemovableDevice, scan: &ScanResult) -> Option<&RemovableDevice> {
+        if !self.devices.iter().any(|d| d.same_medium(dev)) {
+            return None;
+        }
+        let mut matches = self
+            .devices
+            .iter()
+            .filter(|d| d.operation_key() == dev.operation_key() && d.display_name == scan.target);
+        let volume = matches.next()?;
+        matches.next().is_none().then_some(volume)
+    }
+
+    fn wait_volume(&self, dev: &RemovableDevice, scan: &ScanResult) -> Option<RemovableDevice> {
+        if dev.identity.is_none() || scan.probe_error.is_some() {
+            return None;
+        }
+        self.scanned_volume(dev, scan)
+            .filter(|volume| volume.identity.is_some())
+            .cloned()
+    }
+
     fn reserve_batch(&mut self) -> (Vec<RemovableDevice>, Vec<String>) {
         let mut seen = HashSet::new();
         let mut targets = Vec::new();
@@ -393,6 +515,25 @@ impl DeviceState {
             }
         }
         (targets, skipped)
+    }
+
+    fn tray_items(&self) -> Vec<TrayDevice> {
+        self.devices
+            .iter()
+            .map(|dev| {
+                let (action, command) = match self.busy.get(dev.operation_key()) {
+                    Some(task) if task.cancel.is_some() => {
+                        ("取消等待", Some(TrayCommand::CancelEject(device_key(dev))))
+                    }
+                    Some(_) => ("处理中", None),
+                    None => ("安全弹出", Some(TrayCommand::EjectDevice(device_key(dev)))),
+                };
+                TrayDevice {
+                    label: format!("{action} · {}", dev.display_name),
+                    command,
+                }
+            })
+            .collect()
     }
 
     fn items(&self) -> Vec<DeviceItem> {
@@ -484,16 +625,116 @@ impl ScanRequest {
     }
 }
 
+struct RecentRelease {
+    entry: LockEntry,
+    previous: HashSet<HolderKey>,
+    at: Instant,
+    notified: bool,
+}
+
+struct RestartCandidate {
+    released: LockEntry,
+    current: LockEntry,
+    count: usize,
+}
+
+type HolderKey = (u32, Option<u64>);
+
+struct ReleaseSnapshot {
+    target: LockTarget,
+    entry: LockEntry,
+    previous_holders: Option<HashSet<HolderKey>>,
+}
+
+/// 排除原实例仍在、其他既有实例及无法判断启动顺序的记录。
+fn detect_respawned_holder<'a>(
+    entries: &'a [LockEntry],
+    released: &LockEntry,
+    previous: &HashSet<HolderKey>,
+) -> Option<&'a LockEntry> {
+    let started = released.started_at?;
+    if entries
+        .iter()
+        .any(|e| e.pid == released.pid && e.started_at.is_none_or(|t| t == started))
+    {
+        return None;
+    }
+    entries.iter().find(|e| {
+        e.started_at.is_some_and(|t| t > started)
+            && !previous.contains(&(e.pid, e.started_at))
+            && !previous.contains(&(e.pid, None))
+            && e.same_program(released)
+    })
+}
+
+fn format_respawn_guidance(
+    old_entry: &LockEntry,
+    new_entry: &LockEntry,
+    sup: &system::ProcessSupervisorInfo,
+    repeat_count: usize,
+) -> String {
+    let mut lines = vec![format!(
+        "「{}」疑似自动重启（原 PID {} → 新 PID {}）。请先核对新实例和占用路径，避免重复结束进程。",
+        old_entry.name, old_entry.pid, new_entry.pid
+    )];
+    if repeat_count >= 2 {
+        lines.push(format!(
+            "（近 1 分钟内已连续尝试处理该进程 {repeat_count} 次）"
+        ));
+    }
+    lines.push(String::new());
+
+    if let Some(unit) = sup.systemd_unit.as_deref() {
+        let scope = if sup.is_user_service {
+            "用户级"
+        } else {
+            "系统级"
+        };
+        lines.push(format!("• {scope} systemd 服务为 {unit}"));
+        lines.push("• 请先关闭相关窗口或等待后台任务完成。手动停止整个服务可能影响其他进程，请先评估影响。".into());
+    } else if let Some(ppid) = sup.parent_pid
+        && !sup
+            .parent_name
+            .as_deref()
+            .is_some_and(|n| matches!(n, "systemd" | "init"))
+    {
+        let parent_label = sup
+            .parent_name
+            .as_deref()
+            .map(|n| format!("「{n}」(PID {ppid})"))
+            .unwrap_or_else(|| format!("PID {ppid}"));
+        lines.push(format!("• 上级父进程：{parent_label}"));
+        lines.push(format!(
+            "• 请核对父进程 {parent_label} 是否在自动启动子进程，保存工作后关闭相关窗口再重试。"
+        ));
+    } else {
+        lines.push("• 桌面会话或后台服务可能重新启动此程序，也可能有其他实例正在访问目标。".into());
+        lines.push(
+            "• 建议操作：请先关闭所有访问该设备的窗口，或等待后台任务结束。若正在等待自动弹出，释放后会自动继续。".into(),
+        );
+    }
+
+    lines.join("\n")
+}
+
 #[derive(Default)]
 struct ScanSlot {
     request: Option<ScanRequest>,
     displayed: Option<i32>,
     entries: Vec<LockEntry>,
+    /// 记录当前列表中每个进程实例 (pid, started_at) 最初出现时的有效 batch，
+    /// 避免后台刷新因其他进程变化或路径增减误使确认弹窗失效，同时严格拦截 PID 复用。
+    entry_batches: HashMap<HolderKey, i32>,
     can_release: bool,
     expanded_keys: HashSet<(u32, Option<u64>)>,
     pending: bool,
-    /// 管理员深度扫描结果置顶锁定，防止普通权限自动刷新在 1~2 秒内将其覆盖
-    elevated_pinned: bool,
+    /// 完整的深度记录仅保留至普通扫描可以核实该 PID 为止。
+    deep_records: Vec<LockEntry>,
+    inaccessible_pids: Vec<u32>,
+    recent_releases: Vec<RecentRelease>,
+    refresh_after_pending: bool,
+    /// 单调递增版本号，防止乱序异步 UI 回调覆盖更新的列表或已清空的状态
+    ui_seq: u64,
 }
 impl ScanSlot {
     fn multi_target(&self) -> Option<&LockTarget> {
@@ -501,84 +742,292 @@ impl ScanSlot {
         matches!(target, LockTarget::Multiple(_)).then_some(target)
     }
 
+    fn reset(&mut self) {
+        let next_seq = self.ui_seq.wrapping_add(1);
+        *self = Self {
+            ui_seq: next_seq,
+            ..Self::default()
+        };
+    }
+
     fn begin(&mut self, target: LockTarget) -> ScanRequest {
-        self.begin_with_mode(target, false)
+        self.begin_with_mode(target, false, false)
     }
     fn begin_elevated(&mut self, target: LockTarget) -> ScanRequest {
-        self.begin_with_mode(target, true)
+        self.begin_with_mode(target, true, true)
     }
-    fn begin_with_mode(&mut self, target: LockTarget, elevated: bool) -> ScanRequest {
-        let same_target = self
-            .request
-            .as_ref()
-            .is_some_and(|r| r.target.display_label() == target.display_label());
+    /// 同目标重扫时保留当前展示与可操作记录，避免刷新期间闪烁或点击失效；切换目标时正常重置。
+    fn begin_refresh_keep_visible(&mut self, target: LockTarget) -> ScanRequest {
+        self.begin_with_mode(target, false, true)
+    }
+    fn begin_with_mode(
+        &mut self,
+        target: LockTarget,
+        elevated: bool,
+        keep_if_same: bool,
+    ) -> ScanRequest {
+        let same_target = self.has_same_target(&target);
         let request = ScanRequest::new(target, elevated);
         self.request = Some(request.clone());
-        self.displayed = None;
-        self.entries.clear();
-        self.can_release = false;
+        if !(keep_if_same && same_target) {
+            self.displayed = None;
+            self.entries.clear();
+            self.deep_records.clear();
+            self.inaccessible_pids.clear();
+            self.entry_batches.clear();
+            self.can_release = false;
+            self.ui_seq = self.ui_seq.wrapping_add(1);
+        }
         if !same_target {
             self.expanded_keys.clear();
+            self.recent_releases.clear();
         }
         self.pending = true;
-        self.elevated_pinned = elevated;
+        self.refresh_after_pending = false;
         request
     }
     fn current(&self, batch: i32) -> bool {
         self.request.as_ref().is_some_and(|r| r.batch == batch)
     }
+    fn has_same_target(&self, target: &LockTarget) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|r| r.target.same_target(target))
+    }
     fn refresh(&mut self) -> Option<ScanRequest> {
-        if self.pending || self.elevated_pinned {
+        self.refresh_target(self.request.as_ref()?.target.clone())
+    }
+    fn refresh_target(&mut self, target: LockTarget) -> Option<ScanRequest> {
+        if self.pending || !self.has_same_target(&target) {
             return None;
         }
-        // 后台刷新期间仍可操作屏幕上的记录，执行前由核心层再次核实。
-        let request = ScanRequest::new(self.request.as_ref()?.target.clone(), false);
-        self.pending = true;
-        self.request = Some(request.clone());
-        Some(request)
+        Some(self.begin_refresh_keep_visible(target))
+    }
+    fn elevated_pending(&self) -> bool {
+        self.pending && self.request.as_ref().is_some_and(|r| r.elevated)
+    }
+    fn begin_manual_scan(&mut self, target: LockTarget) -> Option<ScanRequest> {
+        if self.elevated_pending() && self.has_same_target(&target) {
+            return None;
+        }
+        Some(self.begin_refresh_keep_visible(target))
+    }
+    fn update_deep_records(&mut self, scan: &mut ScanResult) {
+        if self.elevated_pending() {
+            // 提权助手可见的其他用户及上次无权访问的进程，只提供路径和身份供查看。
+            let (live, records) = std::mem::take(&mut scan.entries)
+                .into_iter()
+                .partition(|e| e.is_current_user && !self.inaccessible_pids.contains(&e.pid));
+            scan.entries = live;
+            if self.deep_records != records {
+                self.displayed = None;
+                self.deep_records = records;
+            }
+        } else {
+            self.inaccessible_pids = std::mem::take(&mut scan.inaccessible_pids);
+            let old_len = self.deep_records.len();
+            self.deep_records.retain(|old| {
+                self.inaccessible_pids.contains(&old.pid)
+                    && !scan.entries.iter().any(|e| e.pid == old.pid)
+            });
+            if self.deep_records.len() != old_len {
+                self.displayed = None;
+            }
+        }
+    }
+
+    fn after_release(
+        &mut self,
+        target: LockTarget,
+        released: Option<(LockEntry, HashSet<HolderKey>)>,
+    ) -> Option<ScanRequest> {
+        if !self.has_same_target(&target) {
+            return None;
+        }
+        if let Some((entry, previous)) = released {
+            self.recent_releases
+                .retain(|r| r.at.elapsed() <= RESPAWN_WINDOW);
+            for r in &mut self.recent_releases {
+                if r.entry.same_program(&entry) {
+                    r.notified = true;
+                }
+            }
+            self.recent_releases.push(RecentRelease {
+                entry,
+                previous,
+                at: Instant::now(),
+                notified: false,
+            });
+        }
+        // 在途扫描可能早于进程退出，完成后合并补扫一次。
+        self.refresh_after_pending = self.pending;
+        self.refresh_target(target)
+    }
+
+    fn take_follow_up(&mut self) -> Option<ScanRequest> {
+        if !self.refresh_after_pending {
+            return None;
+        }
+        self.refresh()
+    }
+
+    fn restart_candidate(&mut self) -> Option<RestartCandidate> {
+        self.recent_releases
+            .retain(|r| r.at.elapsed() <= RESPAWN_WINDOW);
+        self.recent_releases
+            .iter()
+            .filter(|r| !r.notified)
+            .find_map(|r| {
+                let current = detect_respawned_holder(&self.entries, &r.entry, &r.previous)?;
+                Some(RestartCandidate {
+                    released: r.entry.clone(),
+                    current: current.clone(),
+                    count: self
+                        .recent_releases
+                        .iter()
+                        .filter(|other| other.entry.same_program(&r.entry))
+                        .count(),
+                })
+            })
+    }
+
+    fn mark_notified(&mut self, candidate: &RestartCandidate) -> bool {
+        let Some(release) = self.recent_releases.iter_mut().find(|r| {
+            !r.notified && r.entry == candidate.released && r.at.elapsed() <= RESPAWN_WINDOW
+        }) else {
+            return false;
+        };
+        release.notified = true;
+        true
     }
     fn finish(&mut self, batch: i32, entries: Vec<LockEntry>, ok: bool, can_release: bool) -> bool {
         if !self.current(batch) {
             return false;
         }
-        if self.displayed.is_none() || self.entries != entries {
+        if !ok && self.elevated_pending() {
+            self.pending = false;
+            return true;
+        }
+        let mut next_batches = HashMap::with_capacity(entries.len());
+        for e in &entries {
+            let key = (e.pid, e.started_at);
+            let unchanged_identity = self.entries.iter().find(|old| {
+                self.can_release
+                    && can_release
+                    && old.access_mode != AccessMode::Unknown
+                    && e.same_process_holder(old)
+            });
+            let kept = unchanged_identity
+                .and_then(|_| self.entry_batches.get(&key).copied())
+                .unwrap_or(batch);
+            next_batches.insert(key, kept);
+        }
+        if self.displayed.is_none() || self.entries != entries || self.can_release != can_release {
             self.displayed = Some(batch);
         }
         self.entries = entries;
+        self.entry_batches = next_batches;
         self.can_release = can_release;
-        self.expanded_keys
-            .retain(|key| self.entries.iter().any(|e| (e.pid, e.started_at) == *key));
+        self.expanded_keys.retain(|key| {
+            self.entries
+                .iter()
+                .chain(&self.deep_records)
+                .any(|e| (e.pid, e.started_at) == *key)
+        });
         self.pending = false;
-        if !ok {
-            self.elevated_pinned = false;
-        }
+        self.ui_seq = self.ui_seq.wrapping_add(1);
         true
     }
+    fn batch_valid_for(&self, batch: i32, entry: &LockEntry) -> bool {
+        self.displayed == Some(batch)
+            || self
+                .entry_batches
+                .get(&(entry.pid, entry.started_at))
+                .is_some_and(|&b| b == batch)
+    }
     fn toggle_expand(&mut self, batch: i32, pid: u32) -> Option<Vec<LockRow>> {
-        if self.displayed != Some(batch) {
+        let entry = self
+            .entries
+            .iter()
+            .chain(&self.deep_records)
+            .find(|e| e.pid == pid)?;
+        if !self.batch_valid_for(batch, entry) {
             return None;
         }
-        let entry = self.entries.iter().find(|e| e.pid == pid)?;
         let key = (entry.pid, entry.started_at);
         if !self.expanded_keys.remove(&key) {
             self.expanded_keys.insert(key);
         }
-        Some(scan_to_lock_rows(
+        Some(self.lock_rows())
+    }
+    fn lock_rows(&self) -> Vec<LockRow> {
+        let mut rows = scan_to_lock_rows(
             &self.entries,
-            batch,
+            self.displayed.unwrap_or_default(),
+            &self.entry_batches,
             self.can_release,
             &self.expanded_keys,
-        ))
+        );
+        if !self.deep_records.is_empty() {
+            let records = scan_to_lock_rows(
+                &self.deep_records,
+                self.displayed.unwrap_or_default(),
+                &HashMap::new(),
+                false,
+                &self.expanded_keys,
+            );
+            rows.extend(records.into_iter().map(|mut row| {
+                row.risk_level = 1;
+                row.risk_label = "待复核".into();
+                row.access_label = "深度记录".into();
+                row.write_rate_text = SharedString::default();
+                row
+            }));
+        }
+        rows
     }
     fn lookup(&self, batch: i32, pid: u32) -> Option<(LockTarget, LockEntry)> {
-        let request = self
-            .request
-            .as_ref()
-            .filter(|_| self.displayed == Some(batch))?;
-        Some((
-            request.target.clone(),
-            self.entries.iter().find(|e| e.pid == pid)?.clone(),
-        ))
+        let request = self.request.as_ref()?;
+        let entry = self
+            .entries
+            .iter()
+            .chain(&self.deep_records)
+            .find(|e| e.pid == pid)?;
+        if !self.batch_valid_for(batch, entry) {
+            return None;
+        }
+        Some((request.target.clone(), entry.clone()))
+    }
+    fn prepare_release(
+        &self,
+        batch: i32,
+        pid: u32,
+        action: ReleaseAction,
+    ) -> Option<ReleaseSnapshot> {
+        let (target, entry) = self.lookup(batch, pid)?;
+        let exits_process = action == ReleaseAction::ForceTerminate
+            || (action == ReleaseAction::GracefulClose && office::app_name(&entry).is_none());
+        // 句柄和窗口必须来自屏幕上那一版列表，不能仅凭进程身份替换成最新路径或句柄。
+        if !self.can_release || (!exits_process && self.displayed != Some(batch)) {
+            return None;
+        }
+        if !self
+            .entry_batches
+            .contains_key(&(entry.pid, entry.started_at))
+        {
+            return None;
+        }
+        Some(ReleaseSnapshot {
+            target,
+            entry,
+            previous_holders: exits_process.then(|| {
+                self.entries
+                    .iter()
+                    .chain(&self.deep_records)
+                    .map(|e| (e.pid, e.started_at))
+                    .collect()
+            }),
+        })
     }
 }
 
@@ -595,6 +1044,7 @@ pub struct AppController {
     monitor_cv: Condvar,
     diagnostics: Arc<Mutex<DiagnosticsLog>>,
     eject_diagnosis: Arc<Mutex<Option<EjectDiagnosis>>>,
+    relaunching_admin: AtomicBool,
 }
 
 impl AppController {
@@ -616,6 +1066,7 @@ impl AppController {
             monitor_cv: Condvar::new(),
             diagnostics: Arc::new(Mutex::new(DiagnosticsLog::default())),
             eject_diagnosis: Arc::new(Mutex::new(None)),
+            relaunching_admin: AtomicBool::new(false),
         })
     }
 
@@ -643,6 +1094,7 @@ impl AppController {
             if visible {
                 st.consecutive_idle_ticks = 0;
                 st.next_interval = REFRESH_OCCUPIED;
+                st.wake_immediate = true;
             }
             self.monitor_cv.notify_all();
         }
@@ -654,6 +1106,7 @@ impl AppController {
             if tab != 2 {
                 st.consecutive_idle_ticks = 0;
                 st.next_interval = REFRESH_OCCUPIED;
+                st.wake_immediate = true;
             }
             self.monitor_cv.notify_all();
         }
@@ -662,6 +1115,11 @@ impl AppController {
     pub fn set_auto_refresh(&self, enabled: bool) {
         if let Ok(mut st) = self.monitor_state.lock() {
             st.auto_refresh = enabled;
+            if enabled {
+                st.consecutive_idle_ticks = 0;
+                st.next_interval = REFRESH_OCCUPIED;
+                st.wake_immediate = true;
+            }
             self.monitor_cv.notify_all();
         }
         if let Ok(mut cfg) = self.settings.lock() {
@@ -778,16 +1236,31 @@ impl AppController {
     }
 
     pub fn relaunch_as_admin(self: &Arc<Self>) {
+        self.relaunch_as_admin_with_scan(None);
+    }
+
+    pub fn relaunch_as_admin_with_scan(self: &Arc<Self>, scan_path: Option<String>) {
         if system::is_elevated() {
             self.set_status("当前已以管理员身份运行".into(), false);
+            return;
+        }
+        if self
+            .relaunching_admin
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            self.set_status("提权请求进行中，请查看系统授权弹窗".into(), false);
             return;
         }
         let ctrl = Arc::clone(self);
         thread::spawn(move || {
             #[cfg(target_os = "linux")]
-            ctrl.set_status("请在系统弹出的窗口中输入管理员密码...".into(), false);
+            ctrl.set_status("正在请求系统管理员授权...".into(), false);
 
-            match system::relaunch_as_admin(false, None) {
+            let res = system::relaunch_as_admin(false, scan_path.as_deref());
+            ctrl.relaunching_admin.store(false, Ordering::Release);
+
+            match res {
                 Ok(()) => {
                     // Windows 下 ShellExecuteW("runas") 返回成功即表示用户已点“是”且新进程已启动；
                     // Linux 下由新进程通过 UNHOLD_REPLACE_SOCK 通知旧实例退出，避免取消密码框后窗口消失
@@ -797,15 +1270,24 @@ impl AppController {
                         let _ = slint::quit_event_loop();
                     }
                 }
-                Err(err) => {
-                    ctrl.set_status(err, true);
+                Err(system::RelaunchError::DeveloperModeRequired { summary, detail }) => {
+                    ctrl.set_status(summary, true);
+                    ctrl.show_info_dialog("请检查开发者模式的授权状态", detail);
+                }
+                Err(system::RelaunchError::Cancelled(msg)) => {
+                    ctrl.set_status(msg, false);
+                }
+                Err(system::RelaunchError::Failed(msg)) => {
+                    ctrl.set_status(msg.clone(), true);
+                    #[cfg(target_os = "linux")]
+                    ctrl.show_info_dialog("管理员提权启动失败", msg);
                 }
             }
         });
     }
 
     pub fn mark_device_locks_closed(&self) {
-        *self.device_scan.lock().unwrap() = ScanSlot::default();
+        self.device_scan.lock().unwrap().reset();
         if let Ok(mut st) = self.monitor_state.lock() {
             st.device_locks_open = false;
             st.user_collapsed_locks = true;
@@ -866,17 +1348,19 @@ impl AppController {
             let state = self.state.lock().unwrap();
             !state.busy.is_empty() || state.probes.values().any(IoProbeSample::is_active)
         };
-        let has_holders = if active_tab == 0 && device_locks_open {
-            !self.device_scan.lock().unwrap().entries.is_empty()
+        let (has_holders, locks_visible) = if active_tab == 0 && device_locks_open {
+            (!self.device_scan.lock().unwrap().entries.is_empty(), true)
         } else if active_tab == 1 {
-            !self.file_scan.lock().unwrap().entries.is_empty()
+            let slot = self.file_scan.lock().unwrap();
+            (!slot.entries.is_empty(), slot.request.is_some())
         } else {
-            false
+            (false, false)
         };
         if let Ok(mut st) = self.monitor_state.lock() {
             st.next_interval = compute_refresh_interval(
                 is_writing_or_busy,
                 has_holders,
+                locks_visible,
                 &mut st.consecutive_idle_ticks,
             );
         }
@@ -907,23 +1391,22 @@ impl AppController {
             })
             .collect();
 
+        if let Some(req) = request {
+            self.scan_with_probe(req, 150, true);
+        }
         if !probe_targets.is_empty() {
-            let samples = self.engine.probe_devices_write(&probe_targets, 200);
+            let samples = self.engine.probe_devices_write(&probe_targets, 150);
             for (dev, res) in probe_targets.iter().zip(samples) {
                 self.record_probe(dev, res.ok());
             }
             self.push_devices_to_ui();
-        }
-
-        if let Some(req) = request {
-            self.scan(req, true);
         }
     }
 
     fn live_tick_file(&self) {
         let request = self.file_scan.lock().unwrap().refresh();
         if let Some(req) = request {
-            self.scan(req, true);
+            self.scan_with_probe(req, 150, true);
         }
     }
 
@@ -944,20 +1427,13 @@ impl AppController {
                         return;
                     }
                 };
-                let items: Vec<_> = list
-                    .iter()
-                    .map(|d| (device_key(d), d.display_name.clone()))
-                    .collect();
-                {
+                let busy = {
                     let mut state = ctrl.state.lock().unwrap();
-                    state
-                        .probes
-                        .retain(|key, _| items.iter().any(|(k, _)| k == key));
+                    let keys: HashSet<_> = list.iter().map(device_key).collect();
+                    state.probes.retain(|key, _| keys.contains(key));
                     state.devices = list.clone();
-                }
-                if let Some(handle) = ctrl.tray.lock().unwrap().as_ref() {
-                    handle.update_devices(items);
-                }
+                    state.busy.keys().cloned().collect::<HashSet<_>>()
+                };
                 let diag_gone = ctrl
                     .eject_diagnosis
                     .lock()
@@ -969,20 +1445,39 @@ impl AppController {
                 }
                 ctrl.push_devices_to_ui();
                 let mut slot = ctrl.device_scan.lock().unwrap();
-                let present = slot.request.as_ref().is_some_and(|req| {
-                    matches!(&req.target, LockTarget::Device(d) if list.iter().any(|live| live.same_medium(d)))
+                let matched_live = slot.request.as_ref().and_then(|req| match &req.target {
+                    LockTarget::Device(d) => list.iter().find(|live| live.same_medium(d)).cloned(),
+                    _ => None,
                 });
-                if present {
+                if let Some(live) = matched_live {
+                    let visible = {
+                        let st = ctrl.monitor_state.lock().unwrap();
+                        st.window_visible && st.device_locks_open
+                    };
+                    if visible
+                        && !busy.contains(live.operation_key())
+                        && let Some(req) = slot.refresh_target(LockTarget::Device(live))
+                    {
+                        drop(slot);
+                        let c = ctrl.clone();
+                        thread::spawn(move || c.scan(req, true));
+                    }
                     return;
                 }
-                *slot = ScanSlot::default();
+                slot.reset();
                 drop(slot);
                 if let Some(ui) = ctrl.ui_weak.upgrade() {
                     ui.set_show_device_locks(false);
                 }
-                let collapsed = ctrl.monitor_state.lock().unwrap().user_collapsed_locks;
-                if !collapsed && let Some(first) = list.first() {
-                    ctrl.inspect_device(device_key(first));
+                let auto_open = {
+                    let st = ctrl.monitor_state.lock().unwrap();
+                    st.window_visible && !st.user_collapsed_locks
+                };
+                if auto_open
+                    && let Some(first) =
+                        list.into_iter().find(|d| !busy.contains(d.operation_key()))
+                {
+                    ctrl.open_device_locks(first, true);
                 }
             });
         });
@@ -993,27 +1488,61 @@ impl AppController {
             self.set_status("设备已变化，请刷新".into(), true);
             return;
         };
+        self.open_device_locks(dev, false);
+    }
+
+    fn open_device_locks(self: &Arc<Self>, dev: RemovableDevice, silent: bool) {
         {
             let mut st = self.monitor_state.lock().unwrap();
             st.device_locks_open = true;
             st.user_collapsed_locks = false;
             st.consecutive_idle_ticks = 0;
             st.next_interval = REFRESH_OCCUPIED;
+            self.monitor_cv.notify_all();
         }
-        let req = self
-            .device_scan
-            .lock()
-            .unwrap()
-            .begin(LockTarget::Device(dev));
+        let target = LockTarget::Device(dev.clone());
+        let (same_target, req) = {
+            let mut slot = self.device_scan.lock().unwrap();
+            let same_target = slot.has_same_target(&target);
+            let Some(req) = slot.begin_manual_scan(target) else {
+                return;
+            };
+            (same_target, req)
+        };
         if let Some(ui) = self.ui_weak.upgrade() {
-            ui.set_show_device_locks(false);
+            ui.set_selected_device_id(SharedString::from(device_key(&dev)));
+            let state = self.state.lock().unwrap();
+            let task = state.busy.get(dev.operation_key());
+            ui.set_selected_device_busy(task.is_some());
+            ui.set_selected_device_waiting(task.is_some_and(|t| t.cancel.is_some()));
+            drop(state);
+            ui.set_selected_device_label(SharedString::from(&dev.display_name));
+            if !same_target {
+                ui.set_device_lock_rows(ModelRc::default());
+                ui.set_device_inaccessible_count(0);
+                ui.set_device_lock_summary(SharedString::from("正在扫描占用..."));
+            }
+            ui.set_show_device_locks(true);
         }
         let ctrl = self.clone();
-        thread::spawn(move || ctrl.scan(req, false));
+        thread::spawn(move || ctrl.scan(req, silent));
     }
 
     fn scan(&self, req: ScanRequest, silent: bool) {
-        let result = scan_with_activity(&self.engine, &req.target, 250);
+        self.scan_with_probe(req, 250, silent);
+    }
+
+    fn scan_with_probe(&self, req: ScanRequest, probe_ms: u64, silent: bool) {
+        let result = self.scan_and_record(&req.target, probe_ms);
+        self.apply_scan(req, result, silent);
+    }
+
+    fn scan_and_record(
+        &self,
+        target: &LockTarget,
+        probe_ms: u64,
+    ) -> Result<ScanResult, UnholdError> {
+        let result = scan_with_activity(&self.engine, target, probe_ms);
         if let Ok(mut diag) = self.diagnostics.lock() {
             match &result {
                 Ok(scan) => diag.record_scan_ok(
@@ -1024,7 +1553,7 @@ impl AppController {
                 Err(err) => diag.record_scan_err(err),
             }
         }
-        self.apply_scan(req, result, silent);
+        result
     }
 
     pub fn cancel_device_task(&self, key: String) {
@@ -1053,7 +1582,9 @@ impl AppController {
         task: impl FnOnce(&Arc<Self>, &RemovableDevice) -> Result<(), UnholdError> + Send + 'static,
     ) {
         let Some(dev) = self.find_cached_device(&key) else {
-            self.set_status("原设备已移除或更换，请刷新".into(), true);
+            self.set_status("原设备已移除或更换，正在刷新".into(), true);
+            self.notify_tray("unhold — 设备已变化", "已停止操作，正在刷新列表", true);
+            self.refresh_devices();
             return;
         };
         if !self.state.lock().unwrap().reserve(&dev, label) {
@@ -1063,7 +1594,7 @@ impl AppController {
         self.push_devices_to_ui();
         let ctrl = self.clone();
         thread::spawn(move || {
-            let result = confirm_device(&ctrl.engine, &dev).and_then(|_| task(&ctrl, &dev));
+            let result = task(&ctrl, &dev);
             ctrl.state.lock().unwrap().busy.remove(dev.operation_key());
             ctrl.push_devices_to_ui();
             if let Err(err) = result {
@@ -1093,70 +1624,66 @@ impl AppController {
     pub fn eject_all_devices(self: &Arc<Self>) {
         let (targets, mut skipped) = self.state.lock().unwrap().reserve_batch();
 
-        if targets.is_empty() && skipped.is_empty() {
-            self.set_status("当前没有可弹出的设备".into(), false);
+        if targets.is_empty() {
+            let msg = if skipped.is_empty() {
+                "当前没有可弹出的设备"
+            } else {
+                "所有设备都已有任务运行"
+            };
+            self.set_status(msg.into(), false);
             return;
         }
 
         self.dismiss_eject_diagnosis();
         self.push_devices_to_ui();
-        if !targets.is_empty() {
-            self.set_status(
-                format!("正在批量安全弹出 {} 个设备...", targets.len()),
-                false,
-            );
-        }
+        let total = targets.len();
+        self.set_status(format!("正在批量安全弹出 {total} 个设备..."), false);
 
         let ctrl = Arc::clone(self);
-        let probe_ms = self.settings.lock().unwrap().probe_ms;
+        let (sender, results) = std::sync::mpsc::channel();
+        for dev in targets {
+            let ctrl = Arc::clone(self);
+            let sender = sender.clone();
+            thread::spawn(move || {
+                let result = ctrl.eject_when_ready(&dev);
+                let _ = sender.send((dev, result));
+            });
+        }
+        drop(sender);
         thread::spawn(move || {
-            let mut ok_count = 0usize;
             let mut fail_lines = Vec::new();
             let mut ok_lines = Vec::new();
-            let mut last_failure: Option<(RemovableDevice, UnholdError)> = None;
+            let mut completed = 0;
 
-            for dev in targets {
-                let res = confirm_device(&ctrl.engine, &dev).and_then(|()| {
-                    let scan = ctrl.device_activity(&dev, 250)?;
-                    if scan.has_active_write() {
-                        return Err(UnholdError::ActiveWriteBlocked {
-                            write_bps: scan.device_write_bps,
-                            in_flight_io: scan.in_flight_io,
-                            scan: Some(Box::new(scan)),
-                        });
-                    }
-                    safe_eject_device(
-                        &ctrl.engine,
-                        &dev,
-                        SafeEjectOptions {
-                            release_safe: true,
-                            force: false,
-                            probe_ms,
-                        },
-                    )
-                });
-
+            for (dev, res) in results {
+                completed += 1;
                 ctrl.state.lock().unwrap().busy.remove(dev.operation_key());
                 ctrl.push_devices_to_ui();
-
                 match res {
-                    Ok(outcome) => {
-                        ok_count += 1;
+                    Ok(None) => {
+                        skipped.push(format!("– {} — 已取消等待", dev.display_name));
+                        ctrl.finish_wait_cancelled(&dev);
+                    }
+                    Ok(Some(outcome)) => {
+                        ctrl.set_status(
+                            format!("{} · {}", dev.display_name, outcome.message),
+                            false,
+                        );
+                        ctrl.refresh_devices();
                         ok_lines.push(format!("✓ {} — {}", dev.display_name, outcome.message));
                     }
                     Err(err) => {
-                        if matches!(err, UnholdError::ActiveWriteBlocked { .. }) {
-                            skipped.push(format!("– {} — {err}", dev.display_name));
-                        } else {
-                            fail_lines.push(format!("✗ {} — {err}", dev.display_name));
-                        }
-                        last_failure = Some((dev, err));
+                        ctrl.present_eject_failure(&dev, &err);
+                        fail_lines.push(format!("✗ {} — {err}", dev.display_name));
                     }
                 }
             }
 
-            ctrl.refresh_devices();
-
+            if completed != total {
+                ctrl.set_status("部分设备的弹出任务异常中止，请勿拔出".into(), true);
+                return;
+            }
+            let ok_count = ok_lines.len();
             if fail_lines.is_empty() && skipped.is_empty() {
                 let msg = format!("批量安全弹出完成：全部 {ok_count} 个设备已安全移除");
                 ctrl.set_status(msg.clone(), false);
@@ -1167,200 +1694,239 @@ impl AppController {
                     fail_lines.len(),
                     skipped.len()
                 );
-                let missed = fail_lines.len() + skipped.len();
-                let mut report = vec![headline.clone(), String::new()];
-                report.extend(ok_lines);
-                report.extend(fail_lines);
-                report.extend(skipped);
-                let body = report.join("\n");
-                ctrl.set_status(headline.clone(), true);
-                ctrl.notify_tray("unhold — 批量弹出部分遇阻", &headline, true);
-                if missed == 1
-                    && let Some((dev, err)) = last_failure
-                {
-                    ctrl.present_eject_failure(&dev, &err);
+                let has_failures = !fail_lines.is_empty();
+                ctrl.set_status(headline.clone(), has_failures);
+                ctrl.notify_tray("unhold — 批量安全弹出完成", &headline, has_failures);
+                if fail_lines.len() > 1 {
+                    let mut report = vec![headline, String::new()];
+                    report.extend(ok_lines);
+                    report.extend(fail_lines);
+                    report.extend(skipped);
+                    ctrl.show_info_dialog("批量安全弹出结果", report.join("\n"));
                 }
-                ctrl.show_info_dialog("批量安全弹出结果", body);
             }
         });
     }
 
-    pub fn eject_device(self: &Arc<Self>, key: String, release_safe: bool) {
+    pub fn eject_device(self: &Arc<Self>, key: String) {
         self.dismiss_eject_diagnosis_for_key(&key);
-        self.run_device_task(key, "弹出中...", move |ctrl, dev| {
-            let scan = match ctrl.device_activity(dev, 250) {
-                Ok(scan) => scan,
+        self.run_device_task(key, "弹出中...", |ctrl, dev| {
+            match ctrl.eject_when_ready(dev) {
+                Ok(Some(outcome)) => {
+                    let msg = format!("{} · {}", dev.display_name, outcome.message);
+                    ctrl.set_status(msg.clone(), false);
+                    ctrl.notify_tray("unhold — 安全弹出完成", &msg, false);
+                    ctrl.refresh_devices();
+                    Ok(())
+                }
+                Ok(None) => {
+                    ctrl.finish_wait_cancelled(dev);
+                    Ok(())
+                }
                 Err(err) => {
                     ctrl.present_eject_failure(dev, &err);
-                    return Err(err);
+                    Err(err)
                 }
-            };
-            if scan.has_active_write() {
-                if !has_possible_writer(&scan) {
-                    return ctrl.wait_for_idle(dev, release_safe);
-                }
-                ctrl.show_active_write_dialog(
-                    "检测到写入或在途 I/O，已暂停弹出",
-                    format!(
-                        "{} 写速率 {}，在途 I/O {}。请等待传输完成。",
-                        dev.display_name,
-                        scan.rate_label(),
-                        scan.in_flight_io
-                    ),
-                    Some(device_key(dev)),
-                );
-                ctrl.notify_tray("unhold — 已暂停弹出", &dev.display_name, true);
-                return Ok(());
             }
-            ctrl.execute_final_eject(dev, release_safe)
         });
     }
 
     fn device_activity(&self, dev: &RemovableDevice, ms: u64) -> Result<ScanResult, UnholdError> {
-        let scan = scan_with_activity(&self.engine, &LockTarget::Device(dev.clone()), ms)?;
+        let target = LockTarget::Device(dev.clone());
+        let scan = self.scan_and_record(&target, ms)?;
         self.record_probe(dev, scan_sample(&scan));
-        self.push_devices_to_ui();
-        if let Some(reason) = &scan.probe_error {
-            return Err(UnholdError::System(format!("写入状态未知，{reason}")));
+        if scan.probe_error.is_some() {
+            return Err(UnholdError::Busy {
+                message: "写入状态未知，已停止弹出".into(),
+                scan: Some(Box::new(scan)),
+            });
+        }
+        // 等待期间实时监测会跳过忙盘，直接复用本轮结果更新已展开的占用列表。
+        let request = self.device_scan.lock().unwrap().refresh_target(target);
+        if let Some(req) = request {
+            self.apply_scan(req, Ok(scan.clone()), true);
         }
         Ok(scan)
     }
 
-    pub fn wait_and_eject_device(self: &Arc<Self>, key: String) {
-        self.run_device_task(key, "落盘中...", |ctrl, dev| {
-            ctrl.wait_for_idle(dev, true)
-        });
+    // 同一次点击只进入一轮自动释放。之后只观察占用变化并尝试正常卸载。
+    fn eject_when_ready(&self, dev: &RemovableDevice) -> Result<Option<EjectOutcome>, UnholdError> {
+        let start = Instant::now();
+        let mut options = SafeEjectOptions {
+            release_safe: true,
+            force: false,
+            probe_ms: self.settings.lock().unwrap().probe_ms,
+        };
+        confirm_device(&self.engine, dev)?;
+        let mut result = unhold_core::require_idle(self.device_activity(dev, 150)?).map(drop);
+        let mut waited_for_holders = false;
+        loop {
+            let err = match result {
+                Ok(()) => {
+                    let attempt = safe_eject_device(&self.engine, dev, options);
+                    options.release_safe = false;
+                    match attempt {
+                        Ok(outcome) => return Ok(Some(outcome)),
+                        Err(err) => err,
+                    }
+                }
+                Err(err) => err,
+            };
+            let scan = match &err {
+                UnholdError::ActiveWriteBlocked {
+                    scan: Some(scan), ..
+                } => scan,
+                UnholdError::Busy {
+                    scan: Some(scan), ..
+                } if !scan.entries.is_empty()
+                    && (!waited_for_holders || office_holder(scan).is_some()) =>
+                {
+                    waited_for_holders = true;
+                    scan
+                }
+                _ => return Err(err),
+            };
+            let volume = self.state.lock().unwrap().wait_volume(dev, scan);
+            let Some(volume) = volume else {
+                return Err(err);
+            };
+            if !self.wait_for_idle(&volume, scan, options.release_safe, start)? {
+                return Ok(None);
+            }
+            // 等待的是另一分区时，原卷的采样已经过期。
+            result = if dev.same_medium(&volume) {
+                Ok(())
+            } else {
+                unhold_core::require_idle(self.device_activity(dev, 150)?).map(drop)
+            };
+        }
     }
 
     fn wait_for_idle(
-        self: &Arc<Self>,
+        &self,
         dev: &RemovableDevice,
-        release_safe: bool,
-    ) -> Result<(), UnholdError> {
-        if dev.identity.is_none() {
-            return Err(UnholdError::Unsupported(
-                "无法持续确认介质身份，请在写入完成后手动弹出".into(),
-            ));
-        }
-        let cancel = self.enable_task_cancel(dev, "等待落盘 0s");
-        self.set_status(
-            format!(
-                "正在等待 {} 落盘，可随时点击「取消等待」中止",
-                dev.display_name
-            ),
-            false,
-        );
-        let start = Instant::now();
-        let mut flushed = false;
-        let mut quiet = 0;
-        while start.elapsed() < Duration::from_secs(600) {
-            if cancel.load(Ordering::Relaxed) {
-                self.finish_wait_cancelled(dev);
-                return Ok(());
+        initial: &ScanResult,
+        allow_release: bool,
+        start: Instant,
+    ) -> Result<bool, UnholdError> {
+        let writing = initial.has_active_write();
+        let label = if writing {
+            "等待写入结束"
+        } else {
+            "等待释放占用"
+        };
+        let cancel = self.enable_task_cancel(dev, label);
+        let announce = |msg: String| {
+            self.set_status(msg.clone(), false);
+            if !self.monitor_state.lock().unwrap().window_visible {
+                self.notify_tray("unhold — 等待安全弹出", &msg, false);
             }
-            confirm_device(&self.engine, dev)?;
-            let scan = self.device_activity(dev, 500)?;
+        };
+        if writing {
+            announce(format!("{} 正在写入，完成后将自动弹出", dev.display_name));
+        }
+
+        let mut wait = EjectWait::new(writing);
+        let mut shown_holders = false;
+        let mut announced_office = false;
+        let mut scan = initial.clone();
+        loop {
             if cancel.load(Ordering::Relaxed) {
-                self.finish_wait_cancelled(dev);
-                return Ok(());
+                return Ok(false);
+            }
+            if start.elapsed() >= EJECT_WAIT_LIMIT {
+                if !scan.has_active_write() && office_holder(&scan).is_some() {
+                    return Err(UnholdError::Busy {
+                        message: "等待关闭文档超时".into(),
+                        scan: Some(Box::new(scan)),
+                    });
+                }
+                return Err(UnholdError::System(
+                    "自动弹出等待超时，请检查设备写入和占用情况".into(),
+                ));
             }
             let elapsed = format_elapsed_compact(start.elapsed());
-            let phase_label = if scan.device_write_bps > 0 {
-                format!(
-                    "等待落盘 {elapsed} · {}",
-                    format_rate(scan.device_write_bps)
-                )
-            } else if scan.in_flight_io > 0 {
-                format!("等待落盘 {elapsed} · 队列 {}", scan.in_flight_io)
-            } else if has_possible_writer(&scan) {
-                format!("等待落盘 {elapsed} · 等待写入结束")
-            } else if !flushed {
-                format!("等待落盘 {elapsed} · 刷盘中")
-            } else {
-                format!("等待落盘 {elapsed} · 确认空闲")
-            };
-            self.update_busy_label(dev, phase_label);
-
-            if has_possible_writer(&scan) {
-                flushed = false;
-                quiet = 0;
-            } else if !flushed {
-                confirm_device(&self.engine, dev)?;
-                if cancel.load(Ordering::Relaxed) {
-                    self.finish_wait_cancelled(dev);
-                    return Ok(());
+            let step = wait.observe(&scan, allow_release, Instant::now());
+            if !shown_holders && matches!(step, WaitStep::Office(_) | WaitStep::Holders(_)) {
+                self.show_eject_holders(dev, &scan);
+                if matches!(step, WaitStep::Holders(_)) {
+                    announce(format!(
+                        "请释放 {} 上的占用，完成后将自动弹出",
+                        dev.display_name
+                    ));
                 }
-                self.engine.flush_device_cache(dev)?;
-                flushed = true;
-            } else if !scan.has_active_write() {
-                quiet += 1;
-                if quiet >= 2 {
-                    if !self.state.lock().unwrap().begin_final_eject(dev) {
-                        self.finish_wait_cancelled(dev);
-                        return Ok(());
+                shown_holders = true;
+            }
+            let label = match step {
+                WaitStep::Writing if scan.device_write_bps > 0 => {
+                    format!("等待写入 {elapsed} · {}", scan.rate_label())
+                }
+                WaitStep::Writing => format!("等待 I/O {elapsed}"),
+                WaitStep::Flush => {
+                    self.update_busy_label(dev, format!("刷盘中 {elapsed}"));
+                    confirm_device(&self.engine, dev)?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(false);
                     }
+                    self.engine.flush_device_cache(dev)?;
+                    format!("确认空闲 {elapsed}")
+                }
+                WaitStep::ConfirmIdle => format!("确认空闲 {elapsed}"),
+                WaitStep::Office(app) => {
+                    if !announced_office {
+                        announce(format!(
+                            "请在 {app} 中保存并关闭 {} 上的文档，释放后将自动弹出",
+                            dev.display_name
+                        ));
+                        announced_office = true;
+                    }
+                    format!("等待关闭文档 · {elapsed}")
+                }
+                WaitStep::Holders(seconds) => {
+                    format!("等待释放 {} 个占用 · 剩 {seconds}s", scan.entries.len())
+                }
+                WaitStep::TimedOut => {
+                    return Err(UnholdError::Busy {
+                        message: "等待释放占用超时".into(),
+                        scan: Some(Box::new(scan)),
+                    });
+                }
+                WaitStep::Ready => {
+                    let ready = self.state.lock().unwrap().begin_final_eject(dev);
                     self.push_devices_to_ui();
-                    return self.execute_final_eject(dev, release_safe);
+                    return Ok(ready);
                 }
-            } else {
-                quiet = 0;
+            };
+            self.update_busy_label(dev, label);
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
             }
-            for _ in 0..5 {
-                if cancel.load(Ordering::Relaxed) {
-                    self.finish_wait_cancelled(dev);
-                    return Ok(());
-                }
-                thread::sleep(Duration::from_millis(50));
+            let next =
+                confirm_device(&self.engine, dev).and_then(|()| self.device_activity(dev, 500));
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
             }
+            scan = next?;
         }
-        Err(UnholdError::System(
-            "等待落盘超时，请检查设备和写入任务".into(),
-        ))
     }
 
     fn finish_wait_cancelled(&self, dev: &RemovableDevice) {
         if let Ok(mut diag) = self.diagnostics.lock() {
             diag.push_event("用户取消等待自动弹出");
         }
-        self.set_status(format!("已取消等待 {} 自动弹出", dev.display_name), false);
-    }
-
-    fn execute_final_eject(
-        self: &Arc<Self>,
-        dev: &RemovableDevice,
-        release_safe: bool,
-    ) -> Result<(), UnholdError> {
-        let probe_ms = self.settings.lock().unwrap().probe_ms;
-        match safe_eject_device(
-            &self.engine,
-            dev,
-            SafeEjectOptions {
-                release_safe,
-                force: false,
-                probe_ms,
-            },
-        ) {
-            Ok(outcome) => {
-                self.dismiss_eject_diagnosis();
-                let msg = format!("[{}] {}", outcome.device_id, outcome.message);
-                self.set_status(msg.clone(), false);
-                self.notify_tray("unhold — 设备操作结果", &msg, false);
-                self.refresh_devices();
-                Ok(())
-            }
-            Err(err @ UnholdError::ActiveWriteBlocked { .. }) => {
-                self.present_eject_failure(dev, &err);
-                self.show_active_write_dialog("已暂停弹出", err.to_string(), Some(device_key(dev)));
-                Err(err)
-            }
-            Err(err) => {
-                self.present_eject_failure(dev, &err);
-                Err(err)
-            }
+        let msg = format!("已取消等待 {} 自动弹出", dev.display_name);
+        self.set_status(msg.clone(), false);
+        if !self.monitor_state.lock().unwrap().window_visible {
+            self.notify_tray("unhold — 已取消自动弹出", &msg, false);
         }
     }
 
     fn present_eject_failure(&self, dev: &RemovableDevice, err: &UnholdError) {
+        let hidden = !self.monitor_state.lock().unwrap().window_visible;
+        if hidden {
+            self.set_active_tab(0);
+            self.set_window_visible(true);
+        }
         let attached_scan = match err {
             UnholdError::Busy { scan, .. } | UnholdError::ActiveWriteBlocked { scan, .. } => {
                 scan.as_deref()
@@ -1368,20 +1934,14 @@ impl AppController {
             _ => None,
         };
         // 整盘弹出可能被另一个分区拦截，不能把该卷的占用挂在原卷名下。
-        let sibling = attached_scan
-            .filter(|scan| scan.target != dev.display_name)
-            .and_then(|scan| {
-                self.state
-                    .lock()
-                    .unwrap()
-                    .devices
-                    .iter()
-                    .find(|d| {
-                        d.operation_key() == dev.operation_key() && d.display_name == scan.target
-                    })
-                    .cloned()
-            });
-        let dev = sibling.as_ref().unwrap_or(dev);
+        let volume = attached_scan.and_then(|scan| {
+            self.state
+                .lock()
+                .unwrap()
+                .scanned_volume(dev, scan)
+                .cloned()
+        });
+        let dev = volume.as_ref().unwrap_or(dev);
         let diag = build_eject_diagnosis(dev, err);
         let ui_title = diag.title.clone();
         let ui_reason = diag.reason.clone();
@@ -1397,25 +1957,39 @@ impl AppController {
                 ui.set_eject_diag_reason(SharedString::from(ui_reason));
                 ui.set_eject_diag_suggestion(SharedString::from(ui_suggestion));
                 ui.set_eject_diag_visible(true);
+                if hidden {
+                    ui.set_active_tab(0);
+                    let _ = ui.show();
+                    crate::sync_native_window_theme(
+                        &ui,
+                        ThemeMode::from_ui_index(ui.get_theme_mode()),
+                        None,
+                    );
+                }
             }
         });
 
         // 若核心层已返回失败时刻的精确扫描结果，直接灌入并展开占用列表方便一键处理
-        if let Some(scan) = attached_scan.filter(|scan| scan.target == dev.display_name) {
-            {
-                let mut st = self.monitor_state.lock().unwrap();
-                st.device_locks_open = true;
-                st.user_collapsed_locks = false;
-                st.consecutive_idle_ticks = 0;
-                st.next_interval = REFRESH_OCCUPIED;
-            }
-            let req = self
-                .device_scan
-                .lock()
-                .unwrap()
-                .begin(LockTarget::Device(dev.clone()));
-            self.apply_scan(req, Ok(scan.clone()), true);
+        if let Some(scan) = attached_scan.filter(|_| volume.is_some()) {
+            self.show_eject_holders(dev, scan);
         }
+    }
+
+    fn show_eject_holders(&self, dev: &RemovableDevice, scan: &ScanResult) {
+        let req = {
+            let mut slot = self.device_scan.lock().unwrap();
+            if slot.elevated_pending() {
+                return;
+            }
+            let mut st = self.monitor_state.lock().unwrap();
+            st.device_locks_open = true;
+            st.user_collapsed_locks = false;
+            st.consecutive_idle_ticks = 0;
+            st.next_interval = REFRESH_OCCUPIED;
+            self.monitor_cv.notify_all();
+            slot.begin_refresh_keep_visible(LockTarget::Device(dev.clone()))
+        };
+        self.apply_scan(req, Ok(scan.clone()), true);
     }
 
     pub fn dismiss_eject_diagnosis(&self) {
@@ -1462,6 +2036,7 @@ impl AppController {
             key,
             if fast { "快修中..." } else { "修复中..." },
             move |ctrl, dev| {
+                confirm_device(&ctrl.engine, dev)?;
                 let sample = ctrl.engine.probe_device_write(dev, 300)?;
                 if sample.is_active() {
                     return Err(UnholdError::Busy {
@@ -1486,7 +2061,7 @@ impl AppController {
     }
 
     pub fn invalidate_file_scan(&self) {
-        *self.file_scan.lock().unwrap() = ScanSlot::default();
+        self.file_scan.lock().unwrap().reset();
         if let Some(ui) = self.ui_weak.upgrade() {
             ui.set_file_has_scanned(false);
             ui.set_file_lock_rows(ModelRc::default());
@@ -1519,8 +2094,9 @@ impl AppController {
     }
 
     fn start_file_scan(self: &Arc<Self>, target: LockTarget) {
-        self.reset_monitor_backoff(false);
-        self.invalidate_file_scan();
+        if !self.file_scan.lock().unwrap().has_same_target(&target) {
+            self.invalidate_file_scan();
+        }
         let label = target.display_label();
         if let Some(ui) = self.ui_weak.upgrade() {
             ui.set_drop_ticks(0);
@@ -1534,7 +2110,10 @@ impl AppController {
                 ui.set_target_file_path(label.as_str().into());
             }
         }
-        let req = self.file_scan.lock().unwrap().begin(target);
+        let Some(req) = self.file_scan.lock().unwrap().begin_manual_scan(target) else {
+            return;
+        };
+        self.reset_monitor_backoff(false);
         self.set_status(format!("正在扫描占用：{label}"), false);
         let ctrl = self.clone();
         thread::spawn(move || ctrl.scan(req, false));
@@ -1572,7 +2151,7 @@ impl AppController {
                         if !slot.current(req.batch) {
                             return;
                         }
-                        *slot = ScanSlot::default();
+                        slot.reset();
                         drop(slot);
                         if let Some(ui) = ui_weak.upgrade() {
                             ui.set_file_inaccessible_count(0);
@@ -1597,7 +2176,6 @@ impl AppController {
                             format_rate(write_bps),
                             in_flight_io
                         ),
-                        None,
                     );
                 }
                 Err(UnholdError::Busy { message, scan }) => {
@@ -1713,6 +2291,24 @@ impl AppController {
         });
     }
 
+    pub fn focus_office_window(self: &Arc<Self>, batch: i32, pid: u32) {
+        let Some((_, entry)) = self.displayed_entry(batch, pid) else {
+            return;
+        };
+        let Some(app) = office::app_name(&entry) else {
+            return;
+        };
+        let ctrl = self.clone();
+        thread::spawn(move || {
+            if office::focus_window(&entry).is_err() {
+                ctrl.set_status(
+                    format!("无法定位窗口，请手动切换到 {app} 并核对文档路径"),
+                    true,
+                );
+            }
+        });
+    }
+
     pub fn toggle_lock_row_expand(&self, is_device: bool, batch: i32, pid: u32) {
         let slot = self.scan_slot(is_device).clone();
         let weak = self.ui_weak.clone();
@@ -1734,32 +2330,62 @@ impl AppController {
     }
 
     pub fn release_entry_by_pid(self: &Arc<Self>, batch: i32, pid: u32, action: ReleaseAction) {
-        let Some((target, entry)) = self.displayed_entry(batch, pid) else {
+        let snapshot = [&self.device_scan, &self.file_scan]
+            .into_iter()
+            .find_map(|slot| slot.lock().unwrap().prepare_release(batch, pid, action));
+        let Some(ReleaseSnapshot {
+            target,
+            entry,
+            previous_holders,
+        }) = snapshot
+        else {
+            self.set_status("扫描结果已更新，请核对后重试".into(), true);
             return;
         };
+        let is_device = matches!(target, LockTarget::Device(_));
+        if let LockTarget::Device(dev) = &target
+            && !self.state.lock().unwrap().allows_manual_release(dev)
+        {
+            self.set_status("设备任务正在执行，请稍候".into(), false);
+            return;
+        }
         let ctrl = self.clone();
-        thread::spawn(
-            move || match release_checked(&ctrl.engine, &target, &entry, action) {
+        thread::spawn(move || {
+            let result = release_checked(&ctrl.engine, &target, &entry, action);
+            let released = match result {
+                Ok(())
+                    if action == ReleaseAction::GracefulClose
+                        && office::app_name(&entry).is_some() =>
+                {
+                    ctrl.set_status(
+                        "已请求关闭窗口，请在编辑器中确认是否保存。程序会继续检查占用。".into(),
+                        false,
+                    );
+                    None
+                }
                 Ok(()) => {
                     ctrl.set_status(format!("已处理 {} (PID {pid})", entry.name), false);
-                    let request = {
-                        let mut slot = ctrl
-                            .scan_slot(matches!(target, LockTarget::Device(_)))
-                            .lock()
-                            .unwrap();
-                        if slot.displayed == Some(batch) {
-                            Some(slot.begin(target))
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(req) = request {
-                        ctrl.scan(req, true);
-                    }
+                    previous_holders.map(|previous| (entry, previous))
                 }
-                Err(e) => ctrl.set_status(format!("释放失败，{e}"), true),
-            },
-        );
+                Err(UnholdError::NotFound(reason)) => {
+                    ctrl.set_status(format!("未执行释放，{reason}"), true);
+                    None
+                }
+                Err(e) => {
+                    ctrl.set_status(format!("释放失败，{e}"), true);
+                    None
+                }
+            };
+            let request = ctrl
+                .scan_slot(is_device)
+                .lock()
+                .unwrap()
+                .after_release(target, released);
+            if let Some(req) = request {
+                ctrl.scan_with_probe(req, 150, true);
+            }
+            ctrl.reset_monitor_backoff(false);
+        });
     }
 
     fn scan_slot(&self, device: bool) -> &Arc<Mutex<ScanSlot>> {
@@ -1773,6 +2399,9 @@ impl AppController {
     pub fn request_deep_scan(self: &Arc<Self>, is_device: bool) {
         let req = {
             let mut slot = self.scan_slot(is_device).lock().unwrap();
+            if slot.elevated_pending() {
+                return;
+            }
             let Some(target) = slot.request.as_ref().map(|r| r.target.clone()) else {
                 return;
             };
@@ -1911,17 +2540,20 @@ impl AppController {
 
     fn push_devices_to_ui(&self) {
         let state = self.state.clone();
+        let tray = self.tray.lock().unwrap().clone();
         let weak = self.ui_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let items = {
+            let (items, tray_items) = {
                 let state = state.lock().unwrap();
-                state.items()
+                (state.items(), state.tray_items())
             };
-            let current = ui.get_devices();
-            sync_model(&current, items, |model| ui.set_devices(model));
+            if let Some(tray) = tray {
+                tray.update_devices(tray_items);
+            }
+            sync_devices(&ui, items);
         });
     }
 
@@ -1940,32 +2572,139 @@ impl AppController {
         let slot = self.scan_slot(device).clone();
         let weak = self.ui_weak.clone();
         let state = self.state.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let mut slot = slot.lock().unwrap();
-            if !slot.current(req.batch) {
+
+        // 先在工作线程同步提交 ScanSlot 状态，确保实时监测线程立刻看到新条目与 pending=false，
+        // 再通过单调递增的 ui_seq 守护 UI 线程绘制，杜绝异步竞态与乱序覆盖。
+        enum UiScanUpdate {
+            Error {
+                seq: u64,
+                msg: String,
+            },
+            Success {
+                seq: u64,
+                has_holders: bool,
+                summary: String,
+                skipped: i32,
+                sample: Option<IoProbeSample>,
+                probe_error: Option<String>,
+            },
+        }
+
+        let (update, candidate, follow_up) = {
+            let mut guard = slot.lock().unwrap();
+            if !guard.current(req.batch) {
                 return;
             }
-            let scan = match result {
-                Ok(scan) if scan.target == req.target.display_label() => scan,
+            let update = match result {
+                Ok(mut scan) if scan.target == req.target.display_label() => {
+                    let sample = scan_sample(&scan);
+                    let active_write = scan.has_active_write();
+                    let can_release = scan.probe_error.is_none() && !active_write;
+                    guard.update_deep_records(&mut scan);
+                    let records = guard.deep_records.len();
+                    let mut summary = format_ui_scan_summary(&scan, records, active_write);
+                    if records > 0 {
+                        summary.push_str(&format!(" · {records} 条深度记录待复核"));
+                    } else if req.elevated {
+                        summary.push_str(" · 深度扫描");
+                    }
+                    let skipped = scan.inaccessible_process_count.max(records as u32) as i32;
+                    let probe_error = scan.probe_error;
+                    guard.finish(req.batch, scan.entries, true, can_release);
+                    UiScanUpdate::Success {
+                        seq: guard.ui_seq,
+                        has_holders: !guard.entries.is_empty(),
+                        summary,
+                        skipped,
+                        sample,
+                        probe_error,
+                    }
+                }
                 other => {
                     let msg = other
                         .err()
                         .map(|e| format!("扫描失败，{e}"))
                         .unwrap_or_else(|| "扫描目标已变化，请重试".into());
-                    slot.finish(req.batch, vec![], false, false);
-                    drop(slot);
+                    guard.finish(req.batch, vec![], false, false);
+                    UiScanUpdate::Error {
+                        seq: guard.ui_seq,
+                        msg,
+                    }
+                }
+            };
+            let candidate = if matches!(update, UiScanUpdate::Success { .. }) {
+                guard.restart_candidate()
+            } else {
+                None
+            };
+            let follow_up = guard.take_follow_up();
+            (update, candidate, follow_up)
+        };
+        let restart_notice = candidate.map(|candidate| {
+            let busy = matches!(&req.target, LockTarget::Device(dev)
+                if state.lock().unwrap().busy.contains_key(dev.operation_key()));
+            let detail = (!busy).then(|| {
+                let current = &candidate.current;
+                let sup = system::inspect_process_supervisor(current.pid, current.ppid);
+                format_respawn_guidance(&candidate.released, current, &sup, candidate.count)
+            });
+            (candidate, detail)
+        });
+
+        if let UiScanUpdate::Success {
+            has_holders,
+            ref sample,
+            ..
+        } = update
+            && (has_holders || sample.as_ref().is_some_and(IoProbeSample::is_active))
+            && let Ok(mut st) = self.monitor_state.lock()
+        {
+            st.consecutive_idle_ticks = 0;
+            st.next_interval = if sample.as_ref().is_some_and(IoProbeSample::is_active) {
+                REFRESH_WRITING
+            } else {
+                REFRESH_OCCUPIED
+            };
+        }
+
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            match update {
+                UiScanUpdate::Error { seq, msg } => {
+                    if req.elevated {
+                        let guard = slot.lock().unwrap();
+                        if guard.ui_seq != seq
+                            || guard.elevated_pending()
+                            || !guard.has_same_target(&req.target)
+                        {
+                            return;
+                        }
+                        drop(guard);
+                        ui.set_toast_is_error(true);
+                        ui.set_toast_text(msg.as_str().into());
+                        ui.set_toast_visible(true);
+                        if !ui.get_dialog_visible() && !msg.contains("已取消") {
+                            ui.set_dialog_mode(4);
+                            ui.set_dialog_title("无法完成深度扫描".into());
+                            ui.set_dialog_detail(msg.into());
+                            ui.set_dialog_pending_device_id(SharedString::default());
+                            ui.set_dialog_visible(true);
+                        }
+                        return;
+                    }
+                    if slot.lock().unwrap().ui_seq != seq {
+                        return;
+                    }
                     if let LockTarget::Device(dev) = &req.target {
                         let items = {
                             let mut state = state.lock().unwrap();
                             state.probes.remove(&device_key(dev));
                             state.items()
                         };
-                        let current_devices = ui.get_devices();
-                        sync_model(&current_devices, items, |m| ui.set_devices(m));
-                        ui.set_device_inaccessible_count(0);
                         ui.set_selected_device_id(device_key(dev).into());
-                        ui.set_selected_device_label(dev.id.as_str().into());
+                        sync_devices(&ui, items);
+                        ui.set_device_inaccessible_count(0);
+                        ui.set_selected_device_label(dev.display_name.as_str().into());
                         ui.set_show_device_locks(true);
                         let current_rows = ui.get_device_lock_rows();
                         sync_model_by(&current_rows, vec![], lock_row_eq, |m| {
@@ -1984,100 +2723,121 @@ impl AppController {
                     ui.set_toast_is_error(true);
                     ui.set_toast_text(msg.into());
                     ui.set_toast_visible(true);
-                    return;
                 }
-            };
-            let mut summary = format_ui_scan_summary(&scan);
-            if req.elevated {
-                summary.push_str(" · 深度扫描（已暂停自动覆盖）");
-            }
-            let skipped = scan.inaccessible_process_count as i32;
-            let sample = scan_sample(&scan);
-            let can_release = scan.probe_error.is_none() && !scan.has_active_write();
-            slot.finish(req.batch, scan.entries, true, can_release);
-            let rows = scan_to_lock_rows(
-                &slot.entries,
-                slot.displayed.unwrap_or(req.batch),
-                can_release,
-                &slot.expanded_keys,
-            );
-            drop(slot);
-            if let LockTarget::Device(dev) = req.target {
-                let key = device_key(&dev);
-                {
-                    let mut state = state.lock().unwrap();
-                    if let Some(sample) = sample {
-                        state.probes.insert(key.clone(), sample);
-                    } else {
-                        state.probes.remove(&key);
+                UiScanUpdate::Success {
+                    seq,
+                    summary,
+                    skipped,
+                    sample,
+                    probe_error,
+                    ..
+                } => {
+                    let (rows, notice) = {
+                        let mut guard = slot.lock().unwrap();
+                        if guard.ui_seq != seq {
+                            return;
+                        }
+                        let notice = restart_notice.filter(|(candidate, _)| {
+                            !ui.get_dialog_visible() && guard.mark_notified(candidate)
+                        });
+                        (guard.lock_rows(), notice)
+                    };
+                    if let Some((_, Some(detail))) = notice {
+                        ui.set_dialog_mode(4);
+                        ui.set_dialog_title("检测到进程疑似自动重启".into());
+                        ui.set_dialog_detail(detail.into());
+                        ui.set_dialog_pending_device_id(SharedString::default());
+                        ui.set_dialog_visible(true);
+                    } else if let Some((candidate, None)) = notice {
+                        ui.set_toast_is_error(false);
+                        ui.set_toast_text(
+                            format!(
+                                "「{}」疑似自动重启，正在等待释放占用",
+                                candidate.current.name
+                            )
+                            .into(),
+                        );
+                        ui.set_toast_visible(true);
                     }
-                    let items = state.items();
-                    drop(state);
-                    let current_devices = ui.get_devices();
-                    sync_model(&current_devices, items, |m| ui.set_devices(m));
+                    if let LockTarget::Device(dev) = req.target {
+                        let key = device_key(&dev);
+                        {
+                            let mut state = state.lock().unwrap();
+                            if let Some(sample) = sample {
+                                state.probes.insert(key.clone(), sample);
+                            } else {
+                                state.probes.remove(&key);
+                            }
+                            let items = state.items();
+                            drop(state);
+                            let key_s = SharedString::from(key);
+                            if ui.get_selected_device_id() != key_s {
+                                ui.set_selected_device_id(key_s);
+                            }
+                            sync_devices(&ui, items);
+                        }
+                        let dev_label = SharedString::from(dev.display_name);
+                        if ui.get_selected_device_label() != dev_label {
+                            ui.set_selected_device_label(dev_label);
+                        }
+                        if !ui.get_show_device_locks() {
+                            ui.set_show_device_locks(true);
+                        }
+                        let current_rows = ui.get_device_lock_rows();
+                        sync_model_by(&current_rows, rows, lock_row_eq, |m| {
+                            ui.set_device_lock_rows(m)
+                        });
+                        let summary_s = SharedString::from(summary);
+                        if ui.get_device_lock_summary() != summary_s {
+                            ui.set_device_lock_summary(summary_s);
+                        }
+                        if ui.get_device_inaccessible_count() != skipped {
+                            ui.set_device_inaccessible_count(skipped);
+                        }
+                    } else {
+                        if !ui.get_file_has_scanned() {
+                            ui.set_file_has_scanned(true);
+                        }
+                        let current_rows = ui.get_file_lock_rows();
+                        sync_model_by(&current_rows, rows, lock_row_eq, |m| {
+                            ui.set_file_lock_rows(m)
+                        });
+                        let summary_s = SharedString::from(summary);
+                        if ui.get_file_lock_summary() != summary_s {
+                            ui.set_file_lock_summary(summary_s);
+                        }
+                        if ui.get_file_inaccessible_count() != skipped {
+                            ui.set_file_inaccessible_count(skipped);
+                        }
+                    }
+                    if !silent {
+                        ui.set_toast_visible(false);
+                        ui.set_toast_is_error(probe_error.is_some());
+                        let default_toast = if req.elevated {
+                            "深度扫描完成，后续刷新使用当前权限"
+                        } else {
+                            "扫描完成"
+                        };
+                        ui.set_toast_text(probe_error.as_deref().unwrap_or(default_toast).into());
+                        ui.set_toast_visible(true);
+                    }
                 }
-                let key_s = SharedString::from(key);
-                if ui.get_selected_device_id() != key_s {
-                    ui.set_selected_device_id(key_s);
-                }
-                let dev_label = SharedString::from(dev.id);
-                if ui.get_selected_device_label() != dev_label {
-                    ui.set_selected_device_label(dev_label);
-                }
-                if !ui.get_show_device_locks() {
-                    ui.set_show_device_locks(true);
-                }
-                let current_rows = ui.get_device_lock_rows();
-                sync_model_by(&current_rows, rows, lock_row_eq, |m| {
-                    ui.set_device_lock_rows(m)
-                });
-                let summary_s = SharedString::from(summary);
-                if ui.get_device_lock_summary() != summary_s {
-                    ui.set_device_lock_summary(summary_s);
-                }
-                if ui.get_device_inaccessible_count() != skipped {
-                    ui.set_device_inaccessible_count(skipped);
-                }
-            } else {
-                if !ui.get_file_has_scanned() {
-                    ui.set_file_has_scanned(true);
-                }
-                let current_rows = ui.get_file_lock_rows();
-                sync_model_by(&current_rows, rows, lock_row_eq, |m| {
-                    ui.set_file_lock_rows(m)
-                });
-                let summary_s = SharedString::from(summary);
-                if ui.get_file_lock_summary() != summary_s {
-                    ui.set_file_lock_summary(summary_s);
-                }
-                if ui.get_file_inaccessible_count() != skipped {
-                    ui.set_file_inaccessible_count(skipped);
-                }
-            }
-            if !silent {
-                ui.set_toast_visible(false);
-                ui.set_toast_is_error(scan.probe_error.is_some());
-                let default_toast = if req.elevated {
-                    "深度扫描完成（已暂停自动覆盖，手动重新扫描后恢复）"
-                } else {
-                    "扫描完成"
-                };
-                ui.set_toast_text(scan.probe_error.as_deref().unwrap_or(default_toast).into());
-                ui.set_toast_visible(true);
             }
         });
+        if let Some(req) = follow_up {
+            self.scan_with_probe(req, 150, true);
+        }
     }
 
-    fn show_active_write_dialog(&self, title: &str, detail: String, device_id: Option<String>) {
+    fn show_active_write_dialog(&self, title: &str, detail: String) {
         let title = title.to_string();
-        let dev_id = device_id.unwrap_or_default();
         let ui_weak = self.ui_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_dialog_mode(0);
                 ui.set_dialog_title(SharedString::from(title));
                 ui.set_dialog_detail(SharedString::from(detail));
-                ui.set_dialog_pending_device_id(SharedString::from(dev_id));
+                ui.set_dialog_pending_device_id(SharedString::default());
                 ui.set_dialog_visible(true);
             }
         });
@@ -2147,8 +2907,19 @@ fn deep_scan(target: &LockTarget) -> Result<ScanResult, UnholdError> {
             output.status
         )));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| UnholdError::System(format!("无法解析扫描结果，{e}")))
+    let scan: ScanResult = serde_json::from_slice(&output.stdout)
+        .map_err(|e| UnholdError::System(format!("无法解析扫描结果，{e}")))?;
+    #[cfg(target_os = "linux")]
+    let scan = normalize_linux_ownership(scan, unsafe { libc::geteuid() });
+    Ok(scan)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn normalize_linux_ownership(mut scan: ScanResult, uid: u32) -> ScanResult {
+    for entry in &mut scan.entries {
+        entry.is_current_user = entry.linux_uid() == Some(uid);
+    }
+    scan
 }
 
 fn has_possible_writer(scan: &ScanResult) -> bool {
@@ -2297,9 +3068,11 @@ fn format_device_details(dev: &RemovableDevice, probe: Option<IoProbeSample>) ->
     lines.join("\n")
 }
 
-fn format_ui_scan_summary(scan: &ScanResult) -> String {
+fn format_ui_scan_summary(scan: &ScanResult, records: usize, active_write: bool) -> String {
     let holders = if !scan.entries.is_empty() {
         format!("{} 个进程占用", scan.entries.len())
+    } else if records > 0 {
+        "当前权限下未确认占用".into()
     } else if scan.inaccessible_process_count > 0 {
         "在可访问的进程中未发现占用".into()
     } else {
@@ -2317,8 +3090,10 @@ fn format_ui_scan_summary(scan: &ScanResult) -> String {
         )
     } else if scan.in_flight_io > 0 {
         format!("{holders} · 在途 I/O {}", scan.in_flight_io)
-    } else if scan.has_active_write() {
+    } else if active_write {
         format!("{holders} · 检测到进程写入")
+    } else if let Some(app) = office_holder(scan) {
+        format!("{holders} · 请在 {app} 中保存并关闭相关文档")
     } else {
         holders
     }
@@ -2345,6 +3120,7 @@ fn short_risk_label(risk: RiskLevel) -> &'static str {
 fn scan_to_lock_rows(
     entries: &[LockEntry],
     batch: i32,
+    entry_batches: &HashMap<HolderKey, i32>,
     can_release: bool,
     expanded_keys: &HashSet<(u32, Option<u64>)>,
 ) -> Vec<LockRow> {
@@ -2352,7 +3128,13 @@ fn scan_to_lock_rows(
         .into_iter()
         .map(|row| {
             let e = row.entry;
-            let risk_level = match e.risk {
+            let office_app = office::app_name(e);
+            let risk = if office_app.is_some() {
+                e.risk.max(RiskLevel::Caution)
+            } else {
+                e.risk
+            };
+            let risk_level = match risk {
                 RiskLevel::Safe => 0,
                 RiskLevel::Caution => 1,
                 RiskLevel::ActiveWrite => 2,
@@ -2367,13 +3149,26 @@ fn scan_to_lock_rows(
                 .iter()
                 .map(|p| SharedString::from(p.display().to_string()))
                 .collect();
-            let sample = paths.first().cloned().unwrap_or_default();
+            let document = office_app.and_then(|_| {
+                e.locked_paths
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, p)| office::document_name(p).map(|name| (i, name)))
+            });
+            let sample = paths
+                .get(document.map_or(0, |(i, _)| i))
+                .cloned()
+                .unwrap_or_default();
             let locked_path_count = paths.len() as i32;
             let expanded = expanded_keys.contains(&(e.pid, e.started_at));
 
             LockRow {
                 pid: e.pid as i32,
                 batch,
+                process_batch: entry_batches
+                    .get(&(e.pid, e.started_at))
+                    .copied()
+                    .unwrap_or(batch),
                 has_exe_path: e.exe_path.as_ref().is_some_and(|path| path.is_absolute()),
                 can_release: can_release
                     && e.access_mode != AccessMode::Unknown
@@ -2385,14 +3180,17 @@ fn scan_to_lock_rows(
                 name: SharedString::from(&e.name),
                 access_label: SharedString::from(short_access_label(e.access_mode)),
                 risk_level,
-                risk_label: SharedString::from(short_risk_label(e.risk)),
+                risk_label: SharedString::from(short_risk_label(risk)),
                 write_rate_text: SharedString::from(rate_text),
                 sample_path: sample,
                 locked_paths: ModelRc::from(Rc::new(VecModel::from(paths))),
                 locked_path_count,
                 locked_paths_truncated: e.locked_paths_truncated,
                 expanded,
-                is_explorer: cfg!(windows) && is_explorer_process(&e.name),
+                is_explorer: is_explorer_process(&e.name),
+                office_app: office_app.unwrap_or_default().into(),
+                document_name: document.map_or("", |(_, name)| name).into(),
+                can_focus: office_app.is_some() && e.started_at.is_some() && !e.is_system_critical,
                 is_critical: e.is_system_critical
                     || (!cfg!(windows) && is_explorer_process(&e.name)),
                 has_handles: cfg!(windows)
@@ -2500,17 +3298,21 @@ mod tests {
             device_write_bps: 0,
             in_flight_io: 1,
             inaccessible_process_count: 2,
+            inaccessible_pids: vec![],
             scan_duration_ms: 0,
         };
         assert_eq!(
-            format_ui_scan_summary(&scan),
+            format_ui_scan_summary(&scan, 0, scan.has_active_write()),
             "在可访问的进程中未发现占用 · 在途 I/O 1"
         );
         scan.probe_error = Some("计数器不可用".into());
-        assert_eq!(format_ui_scan_summary(&scan), "写入状态未知 · 计数器不可用");
+        assert_eq!(
+            format_ui_scan_summary(&scan, 0, scan.has_active_write()),
+            "写入状态未知 · 计数器不可用"
+        );
         scan.probe_error = Some("扫描不完整，2 个磁盘句柄查询超时".into());
         assert_eq!(
-            format_ui_scan_summary(&scan),
+            format_ui_scan_summary(&scan, 0, scan.has_active_write()),
             "写入状态未知 · 扫描不完整，2 个磁盘句柄查询超时"
         );
     }
@@ -2568,25 +3370,232 @@ mod tests {
         assert!(!slot.finish(auto.batch, vec![], true, true));
     }
 
+    fn scan_result(entries: Vec<LockEntry>, inaccessible_pids: Vec<u32>) -> ScanResult {
+        ScanResult {
+            target: "E:".into(),
+            entries,
+            probe_error: None,
+            device_write_bps: 0,
+            in_flight_io: 0,
+            inaccessible_process_count: inaccessible_pids.len() as u32,
+            inaccessible_pids,
+            scan_duration_ms: 5,
+        }
+    }
+
     #[test]
-    fn deep_scan_result_is_pinned_against_auto_refresh_until_manual_rescan() {
+    fn manual_refresh_preserves_pending_deep_scan_until_target_changes() {
         let mut slot = ScanSlot::default();
-        let deep = slot.begin_elevated(LockTarget::Device(device("E:")));
-        assert!(deep.elevated);
-        assert!(slot.finish(deep.batch, vec![reader()], true, true));
-        // 深度扫描成功后普通自动刷新不能覆盖结果
+        let target = LockTarget::Device(device("E:"));
+        let deep = slot.begin_elevated(target.clone());
+        assert!(slot.begin_manual_scan(target).is_none());
+        assert!(slot.current(deep.batch));
+        let next = slot
+            .begin_manual_scan(LockTarget::Device(device("F:")))
+            .unwrap();
+        assert!(!slot.finish(deep.batch, vec![reader()], true, true));
+        assert!(slot.current(next.batch));
+    }
+
+    #[test]
+    fn deep_scan_summary_keeps_write_warning_for_read_only_records() {
+        let mut slot = ScanSlot::default();
+        slot.begin_elevated(LockTarget::Device(device("E:")));
+        let mut scan = scan_result(
+            vec![LockEntry {
+                is_current_user: false,
+                risk: RiskLevel::ActiveWrite,
+                ..reader()
+            }],
+            vec![],
+        );
+        let active_write = scan.has_active_write();
+        slot.update_deep_records(&mut scan);
+        assert!(scan.entries.is_empty());
+        assert_eq!(
+            format_ui_scan_summary(&scan, slot.deep_records.len(), active_write),
+            "当前权限下未确认占用 · 检测到进程写入"
+        );
+    }
+
+    #[test]
+    fn deep_scan_keeps_inaccessible_records_read_only_while_live_holders_change() {
+        let mut slot = ScanSlot::default();
+        let target = LockTarget::Device(device("E:"));
+        let first = slot.begin(target.clone());
+        slot.update_deep_records(&mut scan_result(vec![], vec![18, 19]));
+        slot.finish(first.batch, vec![], true, true);
+        let deep = slot.begin_elevated(target.clone());
         assert!(slot.refresh().is_none());
-        assert!(slot.lookup(deep.batch, 17).is_some());
+        let own = LockEntry {
+            user: Some("uid:1000".into()),
+            is_current_user: false,
+            ..reader()
+        };
+        let system = LockEntry {
+            pid: 18,
+            user: Some("uid:0".into()),
+            ..reader()
+        };
+        let protected = LockEntry {
+            pid: 19,
+            ..own.clone()
+        };
+        let mut scan =
+            normalize_linux_ownership(scan_result(vec![own, system, protected], vec![]), 1000);
+        slot.update_deep_records(&mut scan);
+        assert_eq!(scan.entries.len(), 1);
+        assert!(scan.entries[0].is_current_user);
+        slot.finish(deep.batch, scan.entries, true, true);
+        let snapshot = slot
+            .prepare_release(deep.batch, 17, ReleaseAction::GracefulClose)
+            .unwrap();
+        assert!(snapshot.previous_holders.unwrap().contains(&(19, Some(1))));
+        assert!(
+            slot.prepare_release(deep.batch, 18, ReleaseAction::ForceTerminate)
+                .is_none()
+        );
+        assert!(
+            slot.prepare_release(deep.batch, 19, ReleaseAction::CloseHandleOnly)
+                .is_none()
+        );
+        assert_eq!(slot.lock_rows().len(), 3);
 
-        // 深度扫描失败（如取消提权）时解除锁定，允许后续恢复刷新
-        let failed_deep = slot.begin_elevated(LockTarget::Device(device("E:")));
-        assert!(slot.finish(failed_deep.batch, vec![], false, false));
-        assert!(slot.refresh().is_some());
+        let auto = slot.refresh().unwrap();
+        assert!(!auto.elevated);
+        let mut scan = scan_result(
+            vec![LockEntry {
+                pid: 20,
+                ..reader()
+            }],
+            vec![18, 99],
+        );
+        slot.update_deep_records(&mut scan);
+        slot.finish(auto.batch, scan.entries, true, true);
+        let rows = slot.lock_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].pid, 20);
+        assert!(rows[0].can_release);
+        assert_eq!(rows[1].pid, 18);
+        assert!(!rows[1].can_release);
+        assert_eq!(rows[1].risk_label, "待复核");
+        assert!(slot.toggle_expand(auto.batch, 18).is_some());
+        assert!(slot.lookup(deep.batch, 17).is_none());
 
-        // 手动发起普通扫描后同样恢复自动刷新
-        let manual = slot.begin(LockTarget::Device(device("E:")));
-        assert!(slot.finish(manual.batch, vec![], true, true));
-        assert!(slot.refresh().is_some());
+        let cancelled = slot.begin_elevated(target);
+        slot.finish(cancelled.batch, vec![], false, false);
+        assert_eq!(slot.lock_rows().len(), 2);
+        let auto = slot.refresh().unwrap();
+        let mut scan = scan_result(
+            vec![LockEntry {
+                pid: 18,
+                started_at: Some(2),
+                ..reader()
+            }],
+            vec![99],
+        );
+        slot.update_deep_records(&mut scan);
+        slot.finish(auto.batch, scan.entries, true, true);
+        assert!(slot.deep_records.is_empty());
+        assert_eq!(slot.lock_rows().len(), 1);
+        assert!(
+            slot.prepare_release(deep.batch, 18, ReleaseAction::ForceTerminate)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn delayed_restart_survives_empty_scans_and_is_announced_once() {
+        let mut slot = ScanSlot::default();
+        let target = LockTarget::Device(device("E:"));
+        let first = slot.begin(target.clone());
+        slot.finish(first.batch, vec![reader()], true, true);
+        let previous = HashSet::from([(17, Some(1))]);
+        let pending = slot.refresh().unwrap();
+        assert!(
+            slot.after_release(target.clone(), Some((reader(), previous.clone())))
+                .is_none()
+        );
+        assert!(slot.refresh_after_pending);
+        slot.finish(pending.batch, vec![reader()], true, true);
+        assert!(slot.restart_candidate().is_none());
+        let empty = slot.take_follow_up().unwrap();
+        assert!(!slot.refresh_after_pending);
+        slot.finish(empty.batch, vec![], true, true);
+        assert!(slot.take_follow_up().is_none());
+        assert!(slot.restart_candidate().is_none());
+
+        let new = LockEntry {
+            pid: 18,
+            started_at: Some(2),
+            ..reader()
+        };
+        let next = slot.refresh().unwrap();
+        slot.finish(next.batch, vec![new.clone()], true, true);
+        let candidate = slot.restart_candidate().unwrap();
+        assert_eq!(candidate.current.pid, 18);
+        assert!(slot.restart_candidate().is_some());
+        assert!(slot.mark_notified(&candidate));
+        assert!(slot.restart_candidate().is_none());
+        let next = slot
+            .after_release(target.clone(), Some((new, HashSet::from([(18, Some(2))]))))
+            .unwrap();
+        slot.finish(
+            next.batch,
+            vec![LockEntry {
+                pid: 19,
+                started_at: Some(3),
+                ..reader()
+            }],
+            true,
+            true,
+        );
+        assert_eq!(slot.restart_candidate().unwrap().count, 2);
+        slot.recent_releases[0].at -= RESPAWN_WINDOW + Duration::from_secs(1);
+        assert_eq!(slot.restart_candidate().unwrap().count, 1);
+        slot.recent_releases[0].at -= RESPAWN_WINDOW + Duration::from_secs(1);
+        assert!(slot.restart_candidate().is_none());
+        slot.after_release(target.clone(), Some((reader(), previous.clone())));
+        slot.begin_refresh_keep_visible(LockTarget::Device(device("F:")));
+        assert!(slot.recent_releases.is_empty());
+        assert!(
+            slot.after_release(target, Some((reader(), previous)))
+                .is_none()
+        );
+        assert!(slot.recent_releases.is_empty());
+    }
+
+    #[test]
+    fn same_display_label_never_transfers_actions_between_targets() {
+        let original = device("E:");
+        let mut replacement = original.clone();
+        replacement.identity = Some("replacement".into());
+        for (a, b) in [
+            (
+                LockTarget::Device(original),
+                LockTarget::Device(replacement),
+            ),
+            (
+                LockTarget::File("doc".into()),
+                LockTarget::Directory("doc".into()),
+            ),
+            (
+                LockTarget::Multiple(vec!["a/report.txt".into(), "a/plan".into()]),
+                LockTarget::Multiple(vec!["b/report.txt".into(), "b/plan".into()]),
+            ),
+        ] {
+            assert_eq!(a.display_label(), b.display_label());
+            let mut slot = ScanSlot::default();
+            let first = slot.begin(a);
+            slot.finish(first.batch, vec![reader()], true, true);
+            slot.toggle_expand(first.batch, 17).unwrap();
+            assert!(slot.refresh_target(b.clone()).is_none());
+            let next = slot.begin_refresh_keep_visible(b);
+            assert!(slot.expanded_keys.is_empty());
+            assert!(slot.lookup(first.batch, 17).is_none());
+            slot.finish(next.batch, vec![reader()], true, true);
+            assert!(slot.lookup(first.batch, 17).is_none());
+        }
     }
 
     #[test]
@@ -2606,12 +3615,7 @@ mod tests {
         // 同一进程在自动刷新后保持展开状态
         let refresh = slot.refresh().unwrap();
         slot.finish(refresh.batch, vec![entry.clone()], true, true);
-        let refreshed_rows = scan_to_lock_rows(
-            &slot.entries,
-            slot.displayed.unwrap(),
-            slot.can_release,
-            &slot.expanded_keys,
-        );
+        let refreshed_rows = slot.lock_rows();
         assert!(refreshed_rows[0].expanded);
 
         // 进程消失后自动清理展开记录
@@ -2625,12 +3629,33 @@ mod tests {
         let mut entry = reader();
         entry.locked_paths = vec![PathBuf::from(r"E:\a.txt"), PathBuf::from(r"E:\b.txt")];
         let expanded = HashSet::new();
-        let row_a = scan_to_lock_rows(std::slice::from_ref(&entry), 1, true, &expanded).remove(0);
-        let row_b = scan_to_lock_rows(std::slice::from_ref(&entry), 1, true, &expanded).remove(0);
+        let row_a = scan_to_lock_rows(
+            std::slice::from_ref(&entry),
+            1,
+            &HashMap::new(),
+            true,
+            &expanded,
+        )
+        .remove(0);
+        let row_b = scan_to_lock_rows(
+            std::slice::from_ref(&entry),
+            1,
+            &HashMap::new(),
+            true,
+            &expanded,
+        )
+        .remove(0);
         assert!(lock_row_eq(&row_a, &row_b));
 
         entry.locked_paths.push(PathBuf::from(r"E:\c.txt"));
-        let row_c = scan_to_lock_rows(std::slice::from_ref(&entry), 1, true, &expanded).remove(0);
+        let row_c = scan_to_lock_rows(
+            std::slice::from_ref(&entry),
+            1,
+            &HashMap::new(),
+            true,
+            &expanded,
+        )
+        .remove(0);
         assert!(!lock_row_eq(&row_a, &row_c));
     }
 
@@ -2644,6 +3669,7 @@ mod tests {
             device_write_bps: 0,
             in_flight_io: 0,
             inaccessible_process_count: 0,
+            inaccessible_pids: vec![],
             scan_duration_ms: 10,
         };
         let diag = build_eject_diagnosis(
@@ -2664,6 +3690,7 @@ mod tests {
             device_write_bps: 0,
             in_flight_io: 0,
             inaccessible_process_count: 3,
+            inaccessible_pids: vec![],
             scan_duration_ms: 10,
         };
         let diag2 = build_eject_diagnosis(
@@ -2684,30 +3711,258 @@ mod tests {
     fn adaptive_refresh_backs_off_when_idle_and_resets_on_activity() {
         let mut idle = 0;
         assert_eq!(
-            compute_refresh_interval(true, false, &mut idle),
+            compute_refresh_interval(true, false, false, &mut idle),
             REFRESH_WRITING
         );
         assert_eq!(idle, 0);
         assert_eq!(
-            compute_refresh_interval(false, true, &mut idle),
+            compute_refresh_interval(false, true, true, &mut idle),
             REFRESH_OCCUPIED
         );
         assert_eq!(idle, 0);
+        // 占用面板展开且空闲时采用更短间隔，确保新占用进程更快自动浮现
         for _ in 0..3 {
             assert_eq!(
-                compute_refresh_interval(false, false, &mut idle),
+                compute_refresh_interval(false, false, true, &mut idle),
+                REFRESH_LOCKS_IDLE_SHORT
+            );
+        }
+        assert_eq!(
+            compute_refresh_interval(false, false, true, &mut idle),
+            REFRESH_LOCKS_IDLE_LONG
+        );
+
+        idle = 0;
+        for _ in 0..3 {
+            assert_eq!(
+                compute_refresh_interval(false, false, false, &mut idle),
                 REFRESH_IDLE_SHORT
             );
         }
         assert_eq!(
-            compute_refresh_interval(false, false, &mut idle),
+            compute_refresh_interval(false, false, false, &mut idle),
             REFRESH_IDLE_LONG
         );
         assert_eq!(
-            compute_refresh_interval(true, false, &mut idle),
+            compute_refresh_interval(true, false, false, &mut idle),
             REFRESH_WRITING
         );
         assert_eq!(idle, 0);
+    }
+
+    #[test]
+    fn automatic_wait_requires_one_identifiable_volume_on_the_original_disk() {
+        let dev = device("E:");
+        let sibling = device("F:");
+        let mut other = device("G:");
+        other.block_device = Some("disk2".into());
+        other.display_name.clone_from(&sibling.display_name);
+        let mut state = DeviceState {
+            devices: vec![dev.clone(), other, sibling.clone()],
+            ..Default::default()
+        };
+        let mut scan = scan_result(vec![], vec![]);
+        assert!(state.wait_volume(&dev, &scan).unwrap().same_medium(&dev));
+        scan.target.clone_from(&sibling.display_name);
+        assert!(
+            state
+                .wait_volume(&dev, &scan)
+                .unwrap()
+                .same_medium(&sibling)
+        );
+        scan.probe_error = Some("采样不完整".into());
+        assert!(state.wait_volume(&dev, &scan).is_none());
+        scan.probe_error = None;
+        state.devices[1].block_device.clone_from(&dev.block_device);
+        assert!(state.wait_volume(&dev, &scan).is_none());
+        state.devices.remove(1);
+        state.devices[1].identity = None;
+        assert!(state.wait_volume(&dev, &scan).is_none());
+        state.devices[1] = sibling;
+        state.devices[0].identity = Some("replacement".into());
+        assert!(state.wait_volume(&dev, &scan).is_none());
+    }
+
+    #[test]
+    fn write_wait_flushes_and_restarts_idle_confirmation_on_new_io() {
+        let mut wait = EjectWait::new(true);
+        let now = Instant::now();
+        let mut scan = scan_result(vec![], vec![]);
+        scan.device_write_bps = 4096;
+        assert_eq!(wait.observe(&scan, true, now), WaitStep::Writing);
+        scan.device_write_bps = 0;
+        assert_eq!(wait.observe(&scan, true, now), WaitStep::Flush);
+        assert_eq!(wait.observe(&scan, true, now), WaitStep::ConfirmIdle);
+        scan.in_flight_io = 1;
+        assert_eq!(wait.observe(&scan, true, now), WaitStep::Writing);
+        scan.in_flight_io = 0;
+        assert_eq!(wait.observe(&scan, true, now), WaitStep::Flush);
+        assert_eq!(wait.observe(&scan, true, now), WaitStep::ConfirmIdle);
+        assert_eq!(wait.observe(&scan, true, now), WaitStep::Ready);
+    }
+
+    #[test]
+    fn idle_writer_or_unknown_holder_does_not_authorize_automatic_release_after_io() {
+        for mode in [AccessMode::Write, AccessMode::Unknown] {
+            let mut wait = EjectWait::new(true);
+            let now = Instant::now();
+            let mut scan = scan_result(vec![reader()], vec![]);
+            scan.entries[0].access_mode = mode;
+            assert_eq!(wait.observe(&scan, true, now), WaitStep::Flush);
+            assert_eq!(wait.observe(&scan, true, now), WaitStep::ConfirmIdle);
+            assert_eq!(wait.observe(&scan, true, now), WaitStep::Holders(30));
+            scan.entries.clear();
+            assert_eq!(wait.observe(&scan, true, now), WaitStep::Ready);
+        }
+    }
+
+    #[test]
+    fn office_wait_survives_long_edits_and_brief_disappearance_during_save() {
+        let mut doc = reader();
+        doc.name = "wps".into();
+        let mut scan = scan_result(vec![doc.clone()], vec![]);
+        let now = Instant::now();
+        let later = now + HOLDER_WAIT_LIMIT + Duration::from_secs(5);
+        let mut wait = EjectWait::new(false);
+        assert_eq!(wait.observe(&scan, false, now), WaitStep::Office("WPS"));
+        scan.entries[0].pid += 1;
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::Office("WPS"));
+        scan.entries.clear();
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::ConfirmIdle);
+        scan.entries.push(doc);
+        scan.device_write_bps = 64;
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::Writing);
+        scan.device_write_bps = 0;
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::Flush);
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::Office("WPS"));
+        scan.entries.clear();
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::ConfirmIdle);
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::Ready);
+    }
+
+    #[test]
+    fn text_editor_waits_for_the_file_without_waiting_for_the_app_to_exit() {
+        let mut entry = reader();
+        entry.name = "deepin-editor".into();
+        entry.locked_paths = vec!["/disk/.笔记.txt.swp".into(), "/disk/笔记.txt".into()];
+        let mut scan = scan_result(vec![entry], vec![]);
+        let rows = scan_to_lock_rows(&scan.entries, 1, &HashMap::new(), true, &HashSet::new());
+        assert_eq!(rows[0].office_app, "文本编辑器");
+        assert_eq!(rows[0].document_name, "笔记.txt");
+        assert_eq!(rows[0].sample_path, "/disk/笔记.txt");
+        assert!(rows[0].can_focus);
+        assert_eq!(rows[0].risk_level, 1);
+
+        let mut wait = EjectWait::new(false);
+        let now = Instant::now();
+        assert_eq!(
+            wait.observe(&scan, true, now),
+            WaitStep::Office("文本编辑器")
+        );
+        scan.entries.clear();
+        assert_eq!(wait.observe(&scan, false, now), WaitStep::ConfirmIdle);
+        assert_eq!(wait.observe(&scan, false, now), WaitStep::Ready);
+        assert_eq!(
+            EjectWait::new(false).observe(&scan, true, now),
+            WaitStep::Ready
+        );
+    }
+
+    #[test]
+    fn office_row_prioritizes_documents_and_keeps_focus_separate_from_exit() {
+        let mut doc = reader();
+        doc.name = "wps.exe".into();
+        doc.access_mode = AccessMode::Unknown;
+        doc.locked_paths = vec!["/disk/~$材料.docx".into(), "/disk/材料.docx".into()];
+        let mut scan = scan_result(vec![doc], vec![]);
+        let rows = scan_to_lock_rows(&scan.entries, 1, &HashMap::new(), false, &HashSet::new());
+        assert_eq!(rows[0].office_app, "WPS");
+        assert_eq!(rows[0].document_name, "材料.docx");
+        assert_eq!(rows[0].sample_path, "/disk/材料.docx");
+        assert!(rows[0].can_focus);
+        assert!(!rows[0].can_release);
+        assert!(format_ui_scan_summary(&scan, 0, false).contains("保存并关闭"));
+        let err = UnholdError::Busy {
+            message: "等待超时".into(),
+            scan: Some(Box::new(scan.clone())),
+        };
+        let diag = build_eject_diagnosis(&device("E:"), &err);
+        assert!(diag.reason.contains("WPS"));
+        assert!(!diag.report.contains("材料"));
+        assert!(!diag.report.contains("WPS"));
+        scan.entries[0].started_at = None;
+        let rows = scan_to_lock_rows(&scan.entries, 1, &HashMap::new(), true, &HashSet::new());
+        assert!(!rows[0].can_focus);
+    }
+
+    #[test]
+    fn remaining_holders_get_one_bounded_wait_even_when_pid_changes() {
+        let now = Instant::now();
+        let mut scan = scan_result(vec![reader()], vec![]);
+        let mut wait = EjectWait::new(false);
+        assert_eq!(wait.observe(&scan, false, now), WaitStep::Holders(30));
+        scan.entries[0].pid += 1;
+        assert_eq!(
+            wait.observe(&scan, false, now + Duration::from_secs(28)),
+            WaitStep::Holders(2)
+        );
+        assert_eq!(
+            wait.observe(&scan, false, now + HOLDER_WAIT_LIMIT),
+            WaitStep::TimedOut
+        );
+    }
+
+    #[test]
+    fn saving_during_holder_wait_starts_a_clean_write_wait() {
+        let mut wait = EjectWait::new(false);
+        let now = Instant::now();
+        let mut scan = scan_result(vec![reader()], vec![]);
+        assert_eq!(wait.observe(&scan, false, now), WaitStep::Holders(30));
+        scan.device_write_bps = 64;
+        assert_eq!(wait.observe(&scan, false, now), WaitStep::Writing);
+        scan.device_write_bps = 0;
+        let later = now + HOLDER_WAIT_LIMIT;
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::Flush);
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::ConfirmIdle);
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::Holders(30));
+        scan.entries.clear();
+        assert_eq!(wait.observe(&scan, false, later), WaitStep::Ready);
+    }
+
+    #[test]
+    fn tray_only_offers_cancel_while_waiting_and_keeps_other_disks_available() {
+        let dev = device("E:");
+        let sibling = device("F:");
+        let mut other = device("G:");
+        other.block_device = Some("disk2".into());
+        let mut state = DeviceState {
+            devices: vec![dev.clone(), sibling.clone(), other.clone()],
+            ..Default::default()
+        };
+        assert!(state.reserve(&dev, "弹出中"));
+        assert!(state.tray_items()[0].command.is_none());
+        assert!(!state.allows_manual_release(&sibling));
+        assert!(state.allows_manual_release(&other));
+        let flag = state.enable_cancel(&dev, "等待写入");
+        assert!(state.allows_manual_release(&sibling));
+        let items = state.tray_items();
+        assert_eq!(
+            items[0].command,
+            Some(TrayCommand::CancelEject(device_key(&dev)))
+        );
+        assert_eq!(
+            items[1].command,
+            Some(TrayCommand::CancelEject(device_key(&sibling)))
+        );
+        assert_eq!(
+            items[2].command,
+            Some(TrayCommand::EjectDevice(device_key(&other)))
+        );
+        assert!(state.cancel_task_by_key(&device_key(&sibling)).is_some());
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(!state.allows_manual_release(&sibling));
+        assert!(state.tray_items()[0].command.is_none());
+        assert!(!state.begin_final_eject(&dev));
     }
 
     #[test]
@@ -2753,7 +4008,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_model_preserves_instance_when_unchanged_or_same_length() {
+    fn sync_model_preserves_instance_when_rows_change_appear_or_disappear() {
         let mut model: ModelRc<i32> = ModelRc::from(Rc::new(VecModel::from(vec![1, 2, 3])));
         let mut replaced = 0usize;
         let current = model.clone();
@@ -2776,8 +4031,10 @@ mod tests {
             replaced += 1;
             model = m;
         });
-        assert_eq!(replaced, 1);
+        assert_eq!(replaced, 0);
         assert_eq!(model.row_count(), 2);
+        sync_model(&model, vec![1, 20, 30], |_| panic!("新增行不应替换列表"));
+        assert_eq!(model.row_data(2), Some(30));
     }
 
     #[test]
@@ -2853,8 +4110,9 @@ mod tests {
             .locked_paths
             .push(std::env::temp_dir().join("document.txt"));
         let empty = HashSet::new();
-        let row =
-            |e: &LockEntry| scan_to_lock_rows(std::slice::from_ref(e), 1, false, &empty).remove(0);
+        let row = |e: &LockEntry| {
+            scan_to_lock_rows(std::slice::from_ref(e), 1, &HashMap::new(), false, &empty).remove(0)
+        };
         assert!(!row(&entry).has_exe_path);
         entry.exe_path = Some("reader".into());
         assert!(!row(&entry).has_exe_path);
@@ -2881,5 +4139,237 @@ mod tests {
         slot.finish(refresh.batch, vec![entry], true, true);
         assert!(slot.lookup(first.batch, 17).is_none());
         assert!(slot.lookup(refresh.batch, 17).is_some());
+    }
+
+    #[test]
+    fn refresh_keeps_entry_batch_when_sibling_changes_or_paths_fluctuate() {
+        let mut slot = ScanSlot::default();
+        let first = slot.begin(LockTarget::Device(device("E:")));
+        let mut a = reader();
+        a.locked_paths = vec![PathBuf::from(r"E:\a.txt")];
+        slot.finish(first.batch, vec![a.clone()], true, true);
+
+        // 后台刷新发现第二个进程且原进程打开了新文件，不应使正在确认中的原进程 batch 失效
+        let r2 = slot.refresh().unwrap();
+        let mut a_updated = a.clone();
+        a_updated.locked_paths.push(PathBuf::from(r"E:\b.txt"));
+        let mut b = reader();
+        b.pid = 99;
+        b.started_at = Some(5);
+        slot.finish(r2.batch, vec![a_updated, b], true, true);
+        assert!(slot.lookup(first.batch, 17).is_some());
+        assert!(slot.lookup(r2.batch, 17).is_some());
+        assert!(slot.lookup(r2.batch, 99).is_some());
+        assert!(slot.lookup(first.batch, 99).is_none());
+        let row = slot
+            .lock_rows()
+            .into_iter()
+            .find(|row| row.pid == 17)
+            .unwrap();
+        assert_eq!(row.batch, r2.batch);
+        assert_eq!(row.process_batch, first.batch);
+
+        let r3 = slot.refresh().unwrap();
+        slot.finish(r3.batch, vec![a], true, true);
+        assert!(
+            slot.prepare_release(row.process_batch, 17, ReleaseAction::ForceTerminate)
+                .is_some()
+        );
+        assert!(
+            slot.prepare_release(row.batch, 17, ReleaseAction::CloseHandleOnly)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn handle_rotation_invalidates_the_row_even_when_paths_are_unchanged() {
+        let mut slot = ScanSlot::default();
+        let first = slot.begin(LockTarget::Device(device("E:")));
+        let mut entry = reader();
+        entry.locked_paths = vec![PathBuf::from(r"E:\a.txt")];
+        slot.finish(first.batch, vec![entry.clone()], true, true);
+        let old = slot.lock_rows().remove(0);
+
+        let next = slot.refresh().unwrap();
+        entry.raw_handles = vec![2];
+        slot.finish(next.batch, vec![entry], true, true);
+        let current = slot.lock_rows().remove(0);
+        assert!(
+            slot.prepare_release(old.batch, 17, ReleaseAction::CloseHandleOnly)
+                .is_none()
+        );
+        let release = slot
+            .prepare_release(current.batch, 17, ReleaseAction::CloseHandleOnly)
+            .unwrap();
+        assert_eq!(release.entry.raw_handles, vec![2]);
+        assert!(
+            slot.prepare_release(old.process_batch, 17, ReleaseAction::ForceTerminate)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn editor_close_needs_current_document_and_does_not_track_process_exit() {
+        let mut slot = ScanSlot::default();
+        let first = slot.begin(LockTarget::Device(device("E:")));
+        let mut entry = reader();
+        entry.name = "notepad.exe".into();
+        entry.locked_paths = vec!["/disk/a.txt".into()];
+        slot.finish(first.batch, vec![entry.clone()], true, true);
+        let row = slot.lock_rows().remove(0);
+        let next = slot.refresh().unwrap();
+        entry.locked_paths = vec!["/disk/b.txt".into()];
+        slot.finish(next.batch, vec![entry], true, true);
+        assert!(
+            slot.prepare_release(row.batch, 17, ReleaseAction::GracefulClose)
+                .is_none()
+        );
+        let close = slot
+            .prepare_release(next.batch, 17, ReleaseAction::GracefulClose)
+            .unwrap();
+        assert!(close.previous_holders.is_none());
+    }
+
+    #[test]
+    fn stale_rows_cannot_select_replacement_handles_or_windows() {
+        let mut slot = ScanSlot::default();
+        let first = slot.begin(LockTarget::Device(device("E:")));
+        let mut entry = reader();
+        entry.locked_paths = vec![PathBuf::from(r"E:\a.txt")];
+        slot.finish(first.batch, vec![entry.clone()], true, true);
+        let row = slot.lock_rows().remove(0);
+        let next = slot.refresh().unwrap();
+        entry.raw_handles = vec![2];
+        entry.locked_paths = vec![PathBuf::from(r"E:\b.txt")];
+        slot.finish(next.batch, vec![entry.clone()], true, true);
+        for action in [
+            ReleaseAction::CloseHandleOnly,
+            ReleaseAction::CloseExplorerWindow,
+        ] {
+            assert!(slot.prepare_release(row.batch, 17, action).is_none());
+            let current = slot.prepare_release(next.batch, 17, action).unwrap();
+            assert_eq!(current.entry, entry);
+            assert!(current.previous_holders.is_none());
+        }
+    }
+
+    #[test]
+    fn process_confirmation_expires_on_identity_or_write_access_change() {
+        for changed in [
+            LockEntry {
+                access_mode: AccessMode::Write,
+                ..reader()
+            },
+            LockEntry {
+                user: Some("other".into()),
+                ..reader()
+            },
+            LockEntry {
+                started_at: Some(2),
+                ..reader()
+            },
+        ] {
+            let mut slot = ScanSlot::default();
+            let first = slot.begin(LockTarget::Device(device("E:")));
+            slot.finish(first.batch, vec![reader()], true, true);
+            let next = slot.refresh().unwrap();
+            slot.finish(next.batch, vec![changed], true, true);
+            assert!(
+                slot.prepare_release(first.batch, 17, ReleaseAction::ForceTerminate)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn existing_or_unverified_instances_are_not_restarts() {
+        let old = LockEntry {
+            started_at: Some(100),
+            ..reader()
+        };
+        let sibling = LockEntry {
+            pid: 18,
+            started_at: Some(120),
+            ..reader()
+        };
+        let mut slot = ScanSlot::default();
+        let first = slot.begin(LockTarget::Device(device("E:")));
+        slot.finish(first.batch, vec![old.clone(), sibling.clone()], true, true);
+        let snapshot = slot
+            .prepare_release(first.batch, 17, ReleaseAction::GracefulClose)
+            .unwrap();
+        let previous = snapshot.previous_holders.unwrap();
+        for candidate in [
+            sibling,
+            LockEntry {
+                pid: 19,
+                started_at: Some(150),
+                user: Some("uid:1001".into()),
+                ..reader()
+            },
+            LockEntry {
+                pid: 19,
+                started_at: Some(90),
+                ..reader()
+            },
+            LockEntry {
+                pid: 19,
+                started_at: None,
+                ..reader()
+            },
+        ] {
+            assert!(detect_respawned_holder(&[candidate], &old, &previous).is_none());
+        }
+        let new = LockEntry {
+            pid: 19,
+            started_at: Some(150),
+            ..reader()
+        };
+        assert!(detect_respawned_holder(&[old.clone(), new], &old, &previous).is_none());
+    }
+
+    #[test]
+    fn detects_respawned_process_and_formats_supervisor_guidance() {
+        let mut old = reader();
+        old.pid = 4001;
+        old.name = "gvfsd-trash".into();
+        old.exe_path = Some(PathBuf::from("/usr/lib/gvfs/gvfsd-trash"));
+
+        let mut respawned = old.clone();
+        respawned.pid = 4088;
+        respawned.started_at = Some(200);
+        respawned.ppid = Some(1);
+
+        let current_entries = [respawned.clone()];
+        let found = detect_respawned_holder(
+            &current_entries,
+            &old,
+            &HashSet::from([(old.pid, old.started_at)]),
+        )
+        .unwrap();
+        assert_eq!(found.pid, 4088);
+
+        let sup = system::ProcessSupervisorInfo {
+            systemd_unit: Some("gvfs-daemon.service".into()),
+            is_user_service: true,
+            parent_pid: None,
+            parent_name: None,
+        };
+        let text = format_respawn_guidance(&old, found, &sup, 2);
+        assert!(text.contains("4001"));
+        assert!(text.contains("4088"));
+        assert!(text.contains("gvfs-daemon.service"));
+        assert!(text.contains("疑似自动重启"));
+        assert!(!text.contains("systemctl"));
+
+        let parent_sup = system::ProcessSupervisorInfo {
+            systemd_unit: None,
+            is_user_service: false,
+            parent_pid: Some(1234),
+            parent_name: Some("wps".into()),
+        };
+        let text2 = format_respawn_guidance(&old, found, &parent_sup, 1);
+        assert!(text2.contains("wps"));
+        assert!(text2.contains("1234"));
     }
 }

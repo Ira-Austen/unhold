@@ -1,6 +1,6 @@
 use crate::linux_parsers::{parse_fdinfo_flags, parse_proc_maps_line, parse_proc_stat_ppid};
 use crate::model::{AccessMode, LockEntry, LockTarget, ScanResult, UnholdError};
-use crate::risk::{assess_entry_risk, is_system_critical_process};
+use crate::risk::{assess_entry_risk, is_system_critical_with_exe};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -28,6 +28,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
             device_write_bps: 0,
             in_flight_io: 0,
             inaccessible_process_count: 0,
+            inaccessible_pids: Vec::new(),
             scan_duration_ms: started.elapsed().as_millis() as u64,
         });
     }
@@ -37,7 +38,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
 
     let self_pid = std::process::id();
     let current_uid = unsafe { libc::geteuid() };
-    let mut inaccessible_process_count = 0u32;
+    let mut inaccessible_pids = Vec::new();
     let mut entries = Vec::new();
 
     let proc_dir =
@@ -61,7 +62,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
         let fd_iter = match fs::read_dir(&fd_dir) {
             Ok(it) => Some(it),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                inaccessible_process_count = inaccessible_process_count.saturating_add(1);
+                inaccessible_pids.push(pid);
                 continue;
             }
             Err(_) => None,
@@ -156,7 +157,7 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
             .as_deref()
             .and_then(crate::linux_parsers::parse_proc_stat_start_time);
         let exe_path = fs::read_link(pid_dir.join("exe")).ok();
-        let is_critical = is_system_critical_process(&name, pid);
+        let is_critical = is_system_critical_with_exe(&name, exe_path.as_deref(), pid);
         let risk = assess_entry_risk(final_mode, 0, 0, 0, is_critical);
 
         entries.push(LockEntry {
@@ -211,7 +212,8 @@ pub fn scan_target(target: &LockTarget) -> Result<ScanResult, UnholdError> {
         entries,
         device_write_bps,
         in_flight_io: 0,
-        inaccessible_process_count,
+        inaccessible_process_count: inaccessible_pids.len() as u32,
+        inaccessible_pids,
         scan_duration_ms: started.elapsed().as_millis() as u64,
     })
 }

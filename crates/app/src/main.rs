@@ -153,8 +153,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<String> = std::env::args().collect();
     let startup = parse_startup_args(&args);
-    let start_minimized = startup.start_minimized && startup.scan_path.is_none();
     let is_elevated_relaunch = startup.is_elevated_relaunch;
+    let start_minimized = startup.start_minimized
+        && startup.scan_path.is_none()
+        && !(cfg!(target_os = "linux") && is_elevated_relaunch);
     let initial_scan_path = startup
         .scan_path
         .as_deref()
@@ -165,7 +167,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 若用户开启了「以管理员身份启动」，手动打开且当前非管理员时自动请求提权：
     // - Windows 弹出 UAC（用户点取消则自动以普通权限继续运行）
-    // - Linux (UOS / 银河麒麟) 弹出 pkexec 密码框，提权成功后由新实例接管并通知旧实例退出
+    // - Linux (UOS / 银河麒麟) 待 IPC 监听就绪后再通过后台线程拉起 pkexec，避免阻塞主线程或早于替换监听
+    #[cfg(windows)]
     if initial_settings.start_as_admin
         && !system::is_elevated()
         && !is_elevated_relaunch
@@ -173,15 +176,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && system::supports_admin_relaunch()
         && system::relaunch_as_admin(false, initial_scan_path.as_deref()).is_ok()
     {
-        #[cfg(windows)]
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    let should_auto_relaunch_admin = initial_settings.start_as_admin
+        && !system::is_elevated()
+        && !is_elevated_relaunch
+        && !start_minimized
+        && system::supports_admin_relaunch();
 
-    // 单实例锁：二次启动直接唤起已有实例（并透传 --scan 路径）；提权重启时等待旧实例退出后无缝接管
-    let _instance_guard = match single_instance::acquire_or_wake(
-        is_elevated_relaunch,
-        initial_scan_path.as_deref(),
-    ) {
+    // 普通启动立即唤醒已有实例。Linux 提权启动先准备独立监听，窗口显示成功后再接管。
+    let instance =
+        single_instance::acquire_or_wake(is_elevated_relaunch, initial_scan_path.as_deref());
+    #[cfg(target_os = "linux")]
+    let instance = instance?;
+    let _instance_guard = match instance {
         single_instance::InstanceStatus::AlreadyRunning => return Ok(()),
         single_instance::InstanceStatus::Primary(guard) => guard,
     };
@@ -229,6 +238,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match event {
                 WindowEvent::HoveredFile(_) => {
                     if let Some(ui) = weak.upgrade() {
+                        ctrl_win.set_active_tab(1);
                         ui.set_active_tab(1);
                         ui.set_file_dragging_over(true);
                     }
@@ -275,9 +285,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = app.as_weak();
         let ctrl_tray = Arc::clone(&ctrl);
         let tray_handle = tray::start_tray(move |cmd| match cmd {
-            TrayCommand::ShowMain => {
+            TrayCommand::ShowMain | TrayCommand::RelaunchAsAdmin => {
                 ctrl_tray.set_window_visible(true);
-                ctrl_tray.refresh_devices();
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = w.upgrade() {
@@ -286,6 +295,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         sync_native_window_theme(&ui, mode, None);
                     }
                 });
+                if matches!(cmd, TrayCommand::RelaunchAsAdmin) {
+                    // 系统可能在弹出密码框前拒绝请求，确保用户能看到失败原因。
+                    ctrl_tray.relaunch_as_admin();
+                } else {
+                    ctrl_tray.refresh_devices();
+                }
             }
             TrayCommand::ShowFileUnlock => {
                 ctrl_tray.set_active_tab(1);
@@ -315,23 +330,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
-            TrayCommand::EjectDevice(dev_id) => {
-                ctrl_tray.set_active_tab(0);
-                ctrl_tray.set_window_visible(true);
-                let w = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = w.upgrade() {
-                        ui.set_active_tab(0);
-                        let _ = ui.show();
-                        let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
-                        sync_native_window_theme(&ui, mode, None);
-                    }
-                });
-                ctrl_tray.eject_device(dev_id, true);
-            }
-            TrayCommand::RelaunchAsAdmin => {
-                ctrl_tray.relaunch_as_admin();
-            }
+            TrayCommand::EjectDevice(dev_id) => ctrl_tray.eject_device(dev_id),
+            TrayCommand::CancelEject(dev_id) => ctrl_tray.cancel_device_task(dev_id),
             TrayCommand::Quit => {
                 ctrl_tray.set_window_visible(false);
                 let _ = slint::quit_event_loop();
@@ -369,15 +369,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let c = Arc::clone(&ctrl);
-        app.on_eject_device(move |id, safe| c.eject_device(id.to_string(), safe));
+        app.on_eject_device(move |id| c.eject_device(id.to_string()));
     }
     {
         let c = Arc::clone(&ctrl);
         app.on_eject_all_devices(move || c.eject_all_devices());
-    }
-    {
-        let c = Arc::clone(&ctrl);
-        app.on_wait_and_eject_device(move |id| c.wait_and_eject_device(id.to_string()));
     }
     {
         let c = Arc::clone(&ctrl);
@@ -448,6 +444,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_release_window(move |pid, batch| {
             c.release_entry_by_pid(batch, pid as u32, ReleaseAction::CloseExplorerWindow)
         });
+    }
+    {
+        let c = Arc::clone(&ctrl);
+        app.on_focus_office(move |pid, batch| c.focus_office_window(batch, pid as u32));
     }
     {
         let c = Arc::clone(&ctrl);
@@ -523,7 +523,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_copy_diagnostics_clicked(move || c.copy_diagnostics_report());
     }
 
-    // Linux 单实例唤醒 & 提权平滑替换监听线程
+    #[cfg(target_os = "linux")]
+    let mut instance_guard = _instance_guard;
     #[cfg(target_os = "linux")]
     {
         let weak = app.as_weak();
@@ -531,6 +532,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ctrl_wake = Arc::clone(&ctrl);
         let ctrl_scan = Arc::clone(&ctrl);
         single_instance::start_linux_ipc_listener(
+            &instance_guard,
             move || {
                 ctrl_wake.set_window_visible(true);
                 let w = weak.clone();
@@ -560,7 +562,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             move || {
                 let _ = slint::quit_event_loop();
             },
-        );
+        )?;
     }
 
     // 启动前台实时监测线程（窗口隐藏回托盘时通过 Condvar 彻底阻塞休眠）
@@ -576,6 +578,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 首次拉取设备并展示主窗口（若桌面无托盘宿主，则忽略 --minimized 直接显示窗口防失联）
     ctrl.refresh_devices();
+    #[cfg(target_os = "linux")]
+    let auto_relaunch_scan = initial_scan_path.clone();
     if let Some(path) = initial_scan_path {
         app.set_active_tab(1);
         ctrl.set_active_tab(1);
@@ -587,6 +591,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctrl.set_window_visible(true);
         app.show()?;
         sync_native_window_theme(&app, initial_theme_mode, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    instance_guard.activate()?;
+
+    #[cfg(target_os = "linux")]
+    if should_auto_relaunch_admin {
+        ctrl.relaunch_as_admin_with_scan(auto_relaunch_scan);
     }
 
     slint::run_event_loop_until_quit()?;
@@ -740,12 +752,85 @@ mod single_instance {
     }
 
     #[cfg(target_os = "linux")]
-    pub struct Guard(std::path::PathBuf);
+    use std::os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::{UnixListener, UnixStream},
+    };
+    #[cfg(target_os = "linux")]
+    use std::{
+        io::{self, Write},
+        path::{Path, PathBuf},
+    };
+
+    #[cfg(target_os = "linux")]
+    pub struct Guard {
+        path: PathBuf,
+        listener: UnixListener,
+        identity: (u64, u64),
+        replace: Option<PathBuf>,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_socket() {
+            return Err(io::Error::other("单实例监听路径已被其他文件占用"));
+        }
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Guard {
+        fn bind(path: PathBuf, replace: Option<PathBuf>) -> io::Result<Self> {
+            let listener = UnixListener::bind(&path)?;
+            let identity = socket_identity(&path)?;
+            Ok(Self {
+                path,
+                listener,
+                identity,
+                replace,
+            })
+        }
+
+        pub fn activate(&mut self) -> io::Result<()> {
+            let Some(path) = self.replace.take() else {
+                return Ok(());
+            };
+            let previous = match socket_identity(&path) {
+                Ok(_) => match UnixStream::connect(&path) {
+                    Ok(stream) => Some(stream),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(e) => return Err(e),
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            // 同目录原子替换，旧实例退出时按文件标识清理，不能误删新监听。
+            std::fs::rename(&self.path, &path)?;
+            self.path = path;
+            if let Some(mut stream) = previous
+                && let Err(err) = stream.write_all(b"QUIT\n")
+            {
+                // 新监听已经生效，旧进程提前退出也不能让新实例跟着退出。
+                tracing::warn!("已接管单实例监听，通知旧实例退出失败，{err}");
+            }
+            Ok(())
+        }
+    }
 
     #[cfg(target_os = "linux")]
     impl Drop for Guard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            if socket_identity(&self.path).ok() == Some(self.identity) {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
 
@@ -758,58 +843,56 @@ mod single_instance {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn acquire_or_wake(replace_previous: bool, scan_path: Option<&str>) -> InstanceStatus {
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
-        use std::time::Duration;
-
-        // 提权后的新实例通过 UNHOLD_REPLACE_SOCK 通知原普通权限实例退出
-        if replace_previous {
-            if let Some(old_sock) = std::env::var_os("UNHOLD_REPLACE_SOCK") {
-                if let Ok(mut stream) = UnixStream::connect(&old_sock) {
-                    let _ = stream.write_all(b"QUIT\n");
-                    drop(stream);
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-            }
+    pub fn acquire_or_wake(
+        replace_previous: bool,
+        scan_path: Option<&str>,
+    ) -> io::Result<InstanceStatus> {
+        if replace_previous && crate::system::is_elevated() {
+            let path = std::env::var_os("UNHOLD_REPLACE_SOCK")
+                .map(PathBuf::from)
+                .filter(|p| p.file_name().is_some_and(|name| name == "unhold.sock"))
+                .unwrap_or_else(socket_path);
+            let temporary = path.with_file_name(format!("unhold-{}.sock", std::process::id()));
+            return Guard::bind(temporary, Some(path)).map(InstanceStatus::Primary);
         }
 
         let path = socket_path();
-        if let Ok(mut stream) = UnixStream::connect(&path) {
-            if replace_previous {
-                let _ = stream.write_all(b"QUIT\n");
-                drop(stream);
-                std::thread::sleep(Duration::from_millis(150));
-            } else {
+        match UnixStream::connect(&path) {
+            Ok(mut stream) => {
                 if let Some(target) = scan_path {
-                    let _ = stream.write_all(format!("SCAN {target}\n").as_bytes());
+                    stream.write_all(format!("SCAN {target}\n").as_bytes())?;
                 } else {
-                    let _ = stream.write_all(b"SHOW\n");
+                    stream.write_all(b"SHOW\n")?;
                 }
-                return InstanceStatus::AlreadyRunning;
+                return Ok(InstanceStatus::AlreadyRunning);
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                socket_identity(&path)?;
+                std::fs::remove_file(&path)?;
+            }
+            Err(e) => return Err(e),
         }
-        let _ = std::fs::remove_file(&path);
-        InstanceStatus::Primary(Guard(path))
+        Guard::bind(path, None).map(InstanceStatus::Primary)
     }
 
     #[cfg(target_os = "linux")]
-    pub fn start_linux_ipc_listener<F, S, Q>(on_wake: F, on_scan: S, on_quit: Q)
+    pub fn start_linux_ipc_listener<F, S, Q>(
+        guard: &Guard,
+        on_wake: F,
+        on_scan: S,
+        on_quit: Q,
+    ) -> io::Result<()>
     where
         F: Fn() + Send + 'static,
         S: Fn(String) + Send + 'static,
         Q: Fn() + Send + 'static,
     {
         use std::io::Read;
-        use std::os::unix::net::UnixListener;
-
-        let path = socket_path();
-        let _ = std::thread::Builder::new()
+        let listener = guard.listener.try_clone()?;
+        std::thread::Builder::new()
             .name("unhold-ipc-linux".into())
             .spawn(move || {
-                let Ok(listener) = UnixListener::bind(&path) else {
-                    return;
-                };
                 for mut stream in listener.incoming().flatten() {
                     let mut buf = String::new();
                     let _ = stream.read_to_string(&mut buf);
@@ -828,7 +911,45 @@ mod single_instance {
                         on_wake();
                     }
                 }
-            });
+            })?;
+        Ok(())
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn relaunch_only_replaces_the_listener_after_the_window_is_ready() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("unhold-ipc-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("active.sock");
+        let temporary = dir.join("pending.sock");
+        let old = Guard::bind(path.clone(), None).unwrap();
+        old.listener.set_nonblocking(true).unwrap();
+
+        // 模拟 AppWindow::new 或 show 返回错误，退出时只清理临时监听。
+        drop(Guard::bind(temporary.clone(), Some(path.clone())).unwrap());
+        assert_eq!(socket_identity(&path).unwrap(), old.identity);
+        assert_eq!(
+            old.listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let mut new = Guard::bind(temporary, Some(path.clone())).unwrap();
+        new.activate().unwrap();
+        let (mut stream, _) = old.listener.accept().unwrap();
+        let mut message = String::new();
+        stream.read_to_string(&mut message).unwrap();
+        assert_eq!(message, "QUIT\n");
+        drop(old);
+        assert_eq!(socket_identity(&path).unwrap(), new.identity);
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(new);
+        // 等待提权期间，旧进程也可能已经自行退出。
+        let mut standalone = Guard::bind(dir.join("pending.sock"), Some(path.clone())).unwrap();
+        standalone.activate().unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(standalone);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]

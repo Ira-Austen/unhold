@@ -4559,6 +4559,7 @@ dependencies = [
  "tracing",
  "trash",
  "windows",
+ "x11rb",
  "zbus",
 ]
 

@@ -10,31 +10,51 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::{IShellWindows, IWebBrowserApp, ShellWindows};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
+    SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
 };
 use windows::core::{BOOL, Interface};
 
 pub fn release_entry(entry: &LockEntry, action: ReleaseAction) -> Result<(), UnholdError> {
     let pid = entry.pid;
-    let rights = match action {
-        ReleaseAction::CloseExplorerWindow => return close_explorer_windows(&entry.locked_paths),
-        ReleaseAction::GracefulClose => PROCESS_SYNCHRONIZE,
-        ReleaseAction::CloseHandleOnly => PROCESS_DUP_HANDLE,
-        ReleaseAction::ForceTerminate => PROCESS_TERMINATE,
-    };
-    if entry.is_system_critical {
+    if entry.is_system_critical && action != ReleaseAction::CloseExplorerWindow {
         return Err(UnholdError::PermissionDenied(format!(
             "拒绝操作系统关键进程 {}",
             entry.name
         )));
     }
-    // 用同一个进程句柄验证创建时间并执行操作，避免 PID 被复用。
+    let rights = match action {
+        ReleaseAction::CloseExplorerWindow => return close_explorer_windows(&entry.locked_paths),
+        ReleaseAction::GracefulClose if crate::office::app_name(entry).is_some() => {
+            return request_office_window(entry, true);
+        }
+        ReleaseAction::GracefulClose => PROCESS_SYNCHRONIZE,
+        ReleaseAction::CloseHandleOnly => PROCESS_DUP_HANDLE,
+        ReleaseAction::ForceTerminate => PROCESS_TERMINATE,
+    };
+    let process = verified_process(entry, rights)?;
+    match action {
+        ReleaseAction::CloseExplorerWindow => unreachable!(),
+        ReleaseAction::GracefulClose => graceful_close_pid(pid, &process),
+        ReleaseAction::CloseHandleOnly => close_handles_only(pid, &process, &entry.raw_handles),
+        ReleaseAction::ForceTerminate => unsafe { TerminateProcess(process.raw(), 1) }
+            .map_err(|e| UnholdError::System(format!("TerminateProcess(PID {pid}) 失败: {e}"))),
+    }
+}
+
+// 用同一个进程句柄验证创建时间并执行操作，避免 PID 被复用。
+fn verified_process(
+    entry: &LockEntry,
+    rights: PROCESS_ACCESS_RIGHTS,
+) -> Result<OwnedHandle, UnholdError> {
+    let pid = entry.pid;
     let process = unsafe { OpenProcess(rights | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
         .ok()
         .and_then(OwnedHandle::new)
@@ -44,13 +64,7 @@ pub fn release_entry(entry: &LockEntry, action: ReleaseAction) -> Result<(), Unh
     {
         return Err(UnholdError::NotFound("进程身份已变化，请重新扫描".into()));
     }
-    match action {
-        ReleaseAction::CloseExplorerWindow => unreachable!(),
-        ReleaseAction::GracefulClose => graceful_close_pid(pid, &process),
-        ReleaseAction::CloseHandleOnly => close_handles_only(pid, &process, &entry.raw_handles),
-        ReleaseAction::ForceTerminate => unsafe { TerminateProcess(process.raw(), 1) }
-            .map_err(|e| UnholdError::System(format!("TerminateProcess(PID {pid}) 失败: {e}"))),
-    }
+    Ok(process)
 }
 
 /// 通过 COM IShellWindows 仅关闭停留在目标盘/目录的资源管理器窗口，绝不杀 explorer.exe
@@ -166,8 +180,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// 向目标 PID 的顶层窗口发送 WM_CLOSE 并等待最多 1.5s 优雅退出
-fn graceful_close_pid(pid: u32, process: &OwnedHandle) -> Result<(), UnholdError> {
+fn visible_windows(pid: u32) -> Result<Vec<HWND>, UnholdError> {
     struct EnumState {
         target_pid: u32,
         hwnds: Vec<HWND>,
@@ -190,17 +203,63 @@ fn graceful_close_pid(pid: u32, process: &OwnedHandle) -> Result<(), UnholdError
         hwnds: Vec::new(),
     };
     unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut EnumState as isize));
+        EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut EnumState as isize))
+            .map_err(|e| UnholdError::System(format!("枚举窗口失败，{e}")))?;
     }
+    Ok(state.hwnds)
+}
 
-    if state.hwnds.is_empty() {
+pub(crate) fn focus_office_window(entry: &LockEntry) -> Result<(), UnholdError> {
+    request_office_window(entry, false)
+}
+
+fn request_office_window(entry: &LockEntry, close: bool) -> Result<(), UnholdError> {
+    let _process = verified_process(entry, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let windows: Vec<_> = visible_windows(entry.pid)?
+        .into_iter()
+        .map(|hwnd| {
+            let mut title = [0u16; 1024];
+            let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+            (hwnd, String::from_utf16_lossy(&title[..len]))
+        })
+        .collect();
+    let hwnd = if close {
+        crate::office::window_for_close(&windows, &entry.locked_paths)?
+    } else {
+        crate::office::select_window(&windows, &entry.locked_paths)
+            .ok_or_else(|| UnholdError::NotFound("未能定位唯一的文档窗口".into()))?
+    };
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != entry.pid {
+            return Err(UnholdError::NotFound("窗口已变化".into()));
+        }
+        if close {
+            return PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
+                .map_err(|e| UnholdError::System(format!("发送关窗请求失败，{e}")));
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            return Err(UnholdError::System("系统未允许切换窗口".into()));
+        }
+    }
+    Ok(())
+}
+
+/// 向目标 PID 的顶层窗口发送 WM_CLOSE 并等待最多 1.5s 优雅退出
+fn graceful_close_pid(pid: u32, process: &OwnedHandle) -> Result<(), UnholdError> {
+    let hwnds = visible_windows(pid)?;
+    if hwnds.is_empty() {
         return Err(UnholdError::Busy {
             message: format!("进程 PID {pid} 无可见顶层窗口，无法通过 WM_CLOSE 优雅关闭"),
             scan: None,
         });
     }
 
-    for hwnd in state.hwnds {
+    for hwnd in hwnds {
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }

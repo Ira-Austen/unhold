@@ -62,6 +62,7 @@ export struct DeviceItem {
 export struct LockRow {
     pid: int,
     batch: int,
+    process-batch: int,
     has-exe-path: bool,
     can-release: bool,
     ppid-text: string,
@@ -77,6 +78,9 @@ export struct LockRow {
     locked-paths-truncated: bool,
     expanded: bool,
     is-explorer: bool,
+    office-app: string,
+    document-name: string,
+    can-focus: bool,
     is-critical: bool,
     has-handles: bool,
 }
