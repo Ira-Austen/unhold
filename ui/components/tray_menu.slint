@@ -1,0 +1,59 @@
+import { Palette } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ContextMenuItem } from "lock_table.slint";
+
+export struct TrayMenuRow {
+    label: string,
+    enabled: bool,
+    separator: bool,
+}
+
+// 主窗口隐藏时，托盘菜单仍需独立显示。
+export component TrayMenu inherits Window {
+    in property <[TrayMenuRow]> rows;
+    in property <int> separators;
+    private property <length> item-height: 30px;
+    private property <length> separator-height: 9px;
+    // X11 在窗口显示前需要定位，此时重复项尚未实例化，不能读取布局的 preferred-height。
+    private property <length> rows-height: (rows.length - separators) * item-height + separators * separator-height;
+    out property <length> menu-width: 300px;
+    out property <length> menu-height: min(480px, rows-height + 10px);
+    callback choose(int);
+    title: "unhold（松手）";
+    icon: @image-url("../../assets/icon.svg");
+    no-frame: true;
+    always-on-top: true;
+    width: root.menu-width;
+    height: root.menu-height;
+    background: Theme.surface;
+    init => { Theme.dark-mode = Palette.color-scheme == ColorScheme.dark; }
+
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.border;
+        scroll := Flickable {
+            x: 5px;
+            y: 5px;
+            width: parent.width - 10px;
+            height: parent.height - 10px;
+            content-width: self.width;
+            content-height: root.rows-height;
+            VerticalLayout {
+                width: scroll.content-width;
+                height: scroll.content-height;
+                for row[i] in root.rows : Rectangle {
+                    height: row.separator ? root.separator-height : root.item-height;
+                    if row.separator : Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                    if !row.separator : ContextMenuItem {
+                        label: row.label;
+                        enabled: row.enabled;
+                        activated => { root.choose(i); }
+                    }
+                }
+            }
+        }
+    }
+}

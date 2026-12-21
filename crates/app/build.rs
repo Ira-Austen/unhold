@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../ui/components/controls.slint");
     println!("cargo:rerun-if-changed=../../ui/components/device_card.slint");
     println!("cargo:rerun-if-changed=../../ui/components/lock_table.slint");
+    println!("cargo:rerun-if-changed=../../ui/components/tray_menu.slint");
     println!("cargo:rerun-if-changed=../../ui/components/danger_dialog.slint");
     println!("cargo:rerun-if-changed=../../assets/icon.svg");
 

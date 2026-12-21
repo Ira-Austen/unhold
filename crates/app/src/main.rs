@@ -144,22 +144,69 @@ fn apply_windows_titlebar_theme(win: &slint::winit_030::winit::window::Window, d
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+struct LinuxBackend {
+    wayland: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+#[cfg(target_os = "linux")]
+impl slint::winit_030::CustomApplicationHandler for LinuxBackend {
+    fn resumed(
+        &mut self,
+        event_loop: &slint::winit_030::winit::event_loop::ActiveEventLoop,
+    ) -> EventResult {
+        use slint::winit_030::winit::platform::wayland::ActiveEventLoopExtWayland;
+
+        self.wayland.set(event_loop.is_wayland());
+        EventResult::Propagate
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxBackend {
+    async fn initialize_window(
+        &self,
+        ui: &AppWindow,
+        show_on_start: bool,
+        mut guard: single_instance::Guard,
+    ) -> Result<single_instance::Guard, Box<dyn std::error::Error>> {
+        if self.wayland.get() {
+            // Wayland 的隐藏窗口不会创建，恢复时也需保留 app_id。
+            // X11 上 set_xdg_app_id 会清空 WM_CLASS 的 instance。
+            slint::set_xdg_app_id("unhold")?;
+        } else {
+            let win = ui.window().winit_window().await?;
+            if let Some(xid) = linux_x11_window_id(&win) {
+                apply_linux_x11_taskbar_hints(xid, true);
+            }
+        }
+        if show_on_start {
+            ui.show()?;
+            if self.wayland.get() {
+                ui.window().winit_window().await?;
+            }
+            sync_native_window_theme(ui, ThemeMode::from_ui_index(ui.get_theme_mode()), None);
+        }
+        guard.activate()?;
+        Ok(guard)
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn configure_linux_window_attributes(
     attrs: slint::winit_030::winit::window::WindowAttributes,
 ) -> slint::winit_030::winit::window::WindowAttributes {
-    use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
     use slint::winit_030::winit::platform::x11::{WindowAttributesExtX11, WindowType};
-    use slint::winit_030::winit::window::Icon;
 
-    let mut attrs = attrs
-        .with_transparent(false)
-        .with_x11_window_type(vec![WindowType::Normal]);
-    attrs = WindowAttributesExtX11::with_name(attrs, "unhold", "unhold");
-    attrs = WindowAttributesExtWayland::with_name(attrs, "unhold", "unhold");
-    if let Ok(icon) = Icon::from_rgba(tray::render_brand_icon_rgba(64), 64, 64) {
-        attrs = attrs.with_window_icon(Some(icon));
+    if tray::creating_tray_menu() {
+        return attrs
+            .with_transparent(false)
+            .with_x11_window_type(vec![WindowType::PopupMenu]);
     }
     attrs
+        .with_transparent(false)
+        .with_x11_window_type(vec![WindowType::Normal])
+        .with_name("unhold", "unhold")
 }
 
 #[cfg(target_os = "linux")]
@@ -174,10 +221,7 @@ fn linux_x11_window_id(win: &slint::winit_030::winit::window::Window) -> Option<
     }
 }
 
-/// 补齐 Linux X11/XWayland 窗口的任务栏标识、ICCCM WM_HINTS、多尺寸 `_NET_WM_ICON` 与正常窗口类型提示。
-///
-/// 解决银河麒麟（UKUI 3.x / 4.x）任务栏在 `winit` 默认属性缺失（如空 `WM_CLASS` instance、缺 `WM_HINTS` /
-/// `WM_CLIENT_LEADER` / `_KDE_NET_WM_DESKTOP_FILE` 或单尺寸图标）时无法显示或匹配窗口图标的问题。
+/// 首次映射前补齐 UKUI 的窗口属性，映射后再请求窗口管理器清除隐藏状态。
 #[cfg(target_os = "linux")]
 fn apply_linux_x11_taskbar_hints(xwindow: u32, set_properties: bool) {
     use x11rb::connection::Connection;
@@ -205,16 +249,7 @@ fn apply_linux_x11_taskbar_hints(xwindow: u32, set_properties: bool) {
     };
 
     if set_properties {
-        // 1. 修正 WM_CLASS 为非空双段 ("unhold", "unhold")，避免 Slint set_xdg_app_id 写入空 instance
-        let _ = conn.change_property8(
-            PropMode::REPLACE,
-            xwindow,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            b"unhold\0unhold\0",
-        );
-
-        // 2. 补齐 ICCCM WM_HINTS（NormalState + input=true + window_group=self）与 WM_CLIENT_LEADER
+        // 补齐 ICCCM WM_HINTS 与 WM_CLIENT_LEADER。
         let mut wm_hints = WmHints::get(&conn, xwindow)
             .ok()
             .and_then(|c| c.reply().ok())
@@ -235,56 +270,39 @@ fn apply_linux_x11_taskbar_hints(xwindow: u32, set_properties: bool) {
             );
         }
 
-        // 3. 明确声明普通顶层窗口类型，防止被 UKUI 任务栏过滤
-        if let (Some(wm_type), Some(wm_type_normal)) = (
-            intern("_NET_WM_WINDOW_TYPE"),
-            intern("_NET_WM_WINDOW_TYPE_NORMAL"),
-        ) {
-            let _ = conn.change_property32(
-                PropMode::REPLACE,
-                xwindow,
-                wm_type,
-                AtomEnum::ATOM,
-                &[wm_type_normal],
-            );
-        }
-
-        // 4. 写入 KDE/UKUI 4.x 与 GTK 桌面文件标识，便于任务栏直接关联 unhold.desktop 与主题图标
+        // 关联 unhold.desktop 与主题图标。
         if let Some(utf8) = intern("UTF8_STRING") {
             if let Some(kde_desktop) = intern("_KDE_NET_WM_DESKTOP_FILE") {
-                let _ = conn.change_property8(
-                    PropMode::REPLACE,
-                    xwindow,
-                    kde_desktop,
-                    utf8,
-                    b"unhold",
-                );
+                let _ =
+                    conn.change_property8(PropMode::REPLACE, xwindow, kde_desktop, utf8, b"unhold");
             }
             if let Some(gtk_app_id) = intern("_GTK_APPLICATION_ID") {
-                let _ = conn.change_property8(
-                    PropMode::REPLACE,
-                    xwindow,
-                    gtk_app_id,
-                    utf8,
-                    b"unhold",
-                );
+                let _ =
+                    conn.change_property8(PropMode::REPLACE, xwindow, gtk_app_id, utf8, b"unhold");
             }
-        }
-
-        // 5. 写入多尺寸 EWMH _NET_WM_ICON，满足 UKUI KWindowSystem::icon(scale=false) 各档尺寸读取
-        if let Some(net_wm_icon) = intern("_NET_WM_ICON") {
-            let icon_data = tray::build_net_wm_icon_cardinals(&[16, 24, 32, 48, 64, 128]);
-            let _ = conn.change_property32(
-                PropMode::REPLACE,
-                xwindow,
-                net_wm_icon,
-                AtomEnum::CARDINAL,
-                &icon_data,
-            );
         }
     }
 
-    // 6. 请求窗口管理器移除可能残留的 SKIP_TASKBAR / SKIP_PAGER 状态（0 = _NET_WM_STATE_REMOVE）
+    // Slint 在 show 时可能重新写入单尺寸图标，映射后也要保留各档尺寸。
+    if let Some(net_wm_icon) = intern("_NET_WM_ICON") {
+        static ICONS: std::sync::LazyLock<Vec<u32>> = std::sync::LazyLock::new(|| {
+            tray::build_net_wm_icon_cardinals(&[16, 24, 32, 48, 64, 128])
+        });
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            xwindow,
+            net_wm_icon,
+            AtomEnum::CARDINAL,
+            &ICONS,
+        );
+    }
+    if set_properties {
+        // 独立的 X11 连接必须等服务器处理完属性写入，才能由 winit 映射窗口。
+        let _ = conn.sync();
+        return;
+    }
+
+    // 请求窗口管理器移除可能残留的 SKIP_TASKBAR / SKIP_PAGER 状态。
     if let (Some(wm_state), Some(skip_taskbar), Some(skip_pager)) = (
         intern("_NET_WM_STATE"),
         intern("_NET_WM_STATE_SKIP_TASKBAR"),
@@ -359,22 +377,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         single_instance::InstanceStatus::Primary(guard) => guard,
     };
 
-    // 确保当前用户图标目录已具备 unhold.svg（便携模式运行也便于 Wayland/UKUI 按 app_id 查找图标）
-    #[cfg(target_os = "linux")]
-    system::ensure_linux_desktop_icon();
-
     // 默认采用 winit + CPU 软渲染（兼容 Win7 及国产信创无 3D 驱动环境）
     let selector = slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into());
     #[cfg(target_os = "linux")]
-    let selector = selector.with_winit_window_attributes_hook(configure_linux_window_attributes);
+    let linux_backend = LinuxBackend::default();
+    #[cfg(target_os = "linux")]
+    selector
+        .with_winit_window_attributes_hook(configure_linux_window_attributes)
+        .with_winit_custom_application_handler(linux_backend.clone())
+        .select()?;
+    #[cfg(not(target_os = "linux"))]
     let _ = selector.select();
 
     let app = AppWindow::new()?;
-    // 持久化 XDG app_id，确保 Wayland 首次显示及隐藏到托盘后重新唤起窗口时均携带 app_id="unhold"
-    #[cfg(target_os = "linux")]
-    let _ = slint::set_xdg_app_id("unhold");
     app.set_app_version(SharedString::from(env!("CARGO_PKG_VERSION")));
     #[cfg(windows)]
     app.set_ui_font_family(SharedString::from("Microsoft YaHei"));
@@ -397,7 +414,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctrl = AppController::new(app.as_weak(), initial_settings);
 
     #[cfg(target_os = "linux")]
-    let linux_x11_hints_state = std::rc::Rc::new(std::cell::Cell::new((0u32, false)));
+    let linux_taskbar_pending = std::rc::Rc::new(std::cell::Cell::new(true));
 
     // 绑定窗口原生文件拖放事件（支持多文件防抖合并扫描）与系统深/浅色实时跟随事件
     {
@@ -407,7 +424,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pending = drop_batch.clone();
         let ctrl_drop = Arc::clone(&ctrl);
         #[cfg(target_os = "linux")]
-        let linux_x11_hints_state_ev = linux_x11_hints_state.clone();
+        let taskbar_pending = linux_taskbar_pending.clone();
         app.on_scan_dropped_files(move || {
             let paths = std::mem::take(&mut *pending.borrow_mut());
             ctrl_drop.scan_file_paths(paths);
@@ -416,23 +433,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(not(target_os = "linux"))]
             let _ = window;
             #[cfg(target_os = "linux")]
+            if taskbar_pending.get()
+                && matches!(
+                    event,
+                    WindowEvent::RedrawRequested | WindowEvent::Focused(true)
+                )
+                && window.is_visible()
             {
-                let _ = window.with_winit_window(|win| {
-                    if let Some(xid) = linux_x11_window_id(win) {
-                        let (applied_xid, state_cleared) = linux_x11_hints_state_ev.get();
-                        let is_mapped_event = matches!(
-                            event,
-                            WindowEvent::RedrawRequested | WindowEvent::Focused(true)
-                        );
-                        if applied_xid != xid {
-                            apply_linux_x11_taskbar_hints(xid, true);
-                            linux_x11_hints_state_ev.set((xid, is_mapped_event));
-                        } else if !state_cleared && is_mapped_event {
-                            apply_linux_x11_taskbar_hints(xid, false);
-                            linux_x11_hints_state_ev.set((xid, true));
-                        }
-                    }
-                });
+                taskbar_pending.set(false);
+                if let Some(xid) = window.with_winit_window(linux_x11_window_id).flatten() {
+                    apply_linux_x11_taskbar_hints(xid, false);
+                }
             }
             match event {
                 WindowEvent::HoveredFile(_) => {
@@ -544,12 +555,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 点击关闭：托盘可用时隐藏回托盘并休眠监测线程（0% CPU）；无托盘宿主时正常退出，避免变成无法唤起的后台幽灵进程
     {
         let ctrl_hide = Arc::clone(&ctrl);
-        #[cfg(target_os = "linux")]
-        let linux_x11_hints_state_hide = linux_x11_hints_state.clone();
         app.window().on_close_requested(move || {
             ctrl_hide.set_window_visible(false);
             #[cfg(target_os = "linux")]
-            linux_x11_hints_state_hide.set((0, false));
+            linux_taskbar_pending.set(true);
             if !tray_available {
                 let _ = slint::quit_event_loop();
             }
@@ -727,7 +736,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(target_os = "linux")]
-    let mut instance_guard = _instance_guard;
+    let instance_guard = _instance_guard;
     #[cfg(target_os = "linux")]
     {
         let weak = app.as_weak();
@@ -783,28 +792,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ctrl.refresh_devices();
     #[cfg(target_os = "linux")]
     let auto_relaunch_scan = initial_scan_path.clone();
-    if let Some(path) = initial_scan_path {
+    let show_on_start = !start_minimized || !tray_available;
+    if initial_scan_path.is_some() {
         app.set_active_tab(1);
         ctrl.set_active_tab(1);
+    }
+    if show_on_start {
         ctrl.set_window_visible(true);
-        app.show()?;
-        sync_native_window_theme(&app, initial_theme_mode, None);
-        ctrl.scan_file_path(path);
-    } else if !start_minimized || !tray_available {
-        ctrl.set_window_visible(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if show_on_start {
         app.show()?;
         sync_native_window_theme(&app, initial_theme_mode, None);
     }
+    if let Some(path) = initial_scan_path {
+        ctrl.scan_file_path(path);
+    }
 
+    // 守卫随事件循环持有，初始化失败仍向启动者返回错误。
     #[cfg(target_os = "linux")]
-    instance_guard.activate()?;
-
+    let startup_result = std::rc::Rc::new(std::cell::Cell::new(None));
     #[cfg(target_os = "linux")]
-    if should_auto_relaunch_admin {
-        ctrl.relaunch_as_admin_with_scan(auto_relaunch_scan);
+    {
+        let ui = app.clone_strong();
+        let result = startup_result.clone();
+        slint::spawn_local(async move {
+            let initialized = linux_backend
+                .initialize_window(&ui, show_on_start, instance_guard)
+                .await;
+            if initialized.is_err() {
+                let _ = slint::quit_event_loop();
+            } else if should_auto_relaunch_admin {
+                ctrl.relaunch_as_admin_with_scan(auto_relaunch_scan);
+            }
+            result.set(Some(initialized));
+        })?;
     }
 
     slint::run_event_loop_until_quit()?;
+    #[cfg(target_os = "linux")]
+    if let Some(result) = startup_result.take() {
+        result?;
+    }
     Ok(())
 }
 

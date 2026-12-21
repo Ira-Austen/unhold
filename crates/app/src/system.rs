@@ -124,59 +124,66 @@ pub fn is_elevated() -> bool {
     }
 }
 
-/// Linux 下确保用户态图标主题目录存在 `unhold.svg`，并补齐已有 `unhold.desktop` 的 `StartupWMClass`，
-/// 供银河麒麟（UKUI / kylin-wlcom）与主流 Wayland/X11 任务栏按 `app_id` / `WM_CLASS` 解析图标。
+/// 返回托盘宿主可用的图标目录。提权或写入失败时由托盘直接提供位图。
 #[cfg(target_os = "linux")]
-pub fn ensure_linux_desktop_icon() {
+pub fn ensure_linux_desktop_icon() -> Option<String> {
     if is_elevated() {
-        return;
+        return None;
     }
-    let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
+    let data_dir = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
                 .map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
-        })
-    else {
-        return;
-    };
-    ensure_desktop_icon_in_dir(&data_dir);
+        })?;
+    ensure_desktop_icon_in_dir(&data_dir)
 }
 
 #[cfg(any(target_os = "linux", test))]
 const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/icon.svg");
 
 #[cfg(any(target_os = "linux", test))]
-fn write_file_if_changed(path: &std::path::Path, content: &[u8]) {
-    if let Ok(existing) = std::fs::read(path)
-        && existing == content
-    {
-        return;
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, content);
+pub(crate) fn render_app_icon(size: u32) -> resvg::tiny_skia::Pixmap {
+    use resvg::{tiny_skia, usvg};
+    static ICON: std::sync::LazyLock<usvg::Tree> = std::sync::LazyLock::new(|| {
+        usvg::Tree::from_data(APP_ICON_SVG, &usvg::Options::default())
+            .expect("内嵌的 assets/icon.svg 无效")
+    });
+    let scale = size as f32 / ICON.size().width();
+    let mut image = tiny_skia::Pixmap::new(size, size).expect("图标尺寸无效");
+    resvg::render(
+        &ICON,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut image.as_mut(),
+    );
+    image
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn ensure_desktop_icon_in_dir(data_dir: &std::path::Path) {
-    // 1. 标准 hicolor 主题路径（Wayland kylin-wlcom / Qt QIcon::fromTheme / GTK 共用）
-    let hicolor_svg = data_dir
-        .join("icons")
-        .join("hicolor")
-        .join("scalable")
-        .join("apps")
-        .join("unhold.svg");
-    write_file_if_changed(&hicolor_svg, APP_ICON_SVG);
+fn write_file_if_changed(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    if let Ok(existing) = std::fs::read(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
+}
 
-    // 2. UKUI 3.x Wayland 任务栏回退直接查找 `~/.local/share/icons/<id>.svg`
-    let direct_svg = data_dir.join("icons").join("unhold.svg");
-    write_file_if_changed(&direct_svg, APP_ICON_SVG);
+#[cfg(any(target_os = "linux", test))]
+fn ensure_desktop_icon_in_dir(data_dir: &std::path::Path) -> Option<String> {
+    let icons = data_dir.join("icons");
+    let _ = write_file_if_changed(
+        &icons.join("hicolor/scalable/apps/unhold.svg"),
+        APP_ICON_SVG,
+    );
+    let _ = write_file_if_changed(&icons.join("unhold.svg"), APP_ICON_SVG);
 
-    // 3. 若用户已通过旧版 install-user.sh 创建 unhold.desktop，自动补齐 StartupWMClass=unhold
+    // 若用户已通过旧版 install-user.sh 创建 unhold.desktop，自动补齐 StartupWMClass=unhold
     let desktop_file = data_dir.join("applications").join("unhold.desktop");
     if let Ok(existing) = std::fs::read_to_string(&desktop_file) {
         let has_wm_class = existing
@@ -191,6 +198,10 @@ fn ensure_desktop_icon_in_dir(data_dir: &std::path::Path) {
             let _ = std::fs::write(&desktop_file, updated);
         }
     }
+    // UKUI 主题缓存未刷新时还会在 IconThemePath 下查找 PNG。
+    let png = render_app_icon(64).encode_png().ok()?;
+    write_file_if_changed(&icons.join("hicolor/64x64/apps/unhold.png"), &png).ok()?;
+    icons.into_os_string().into_string().ok()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1283,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_desktop_icon_installs_svg_and_patches_existing_desktop_entry() {
+    fn ensure_desktop_icon_installs_svg_and_png_and_patches_existing_desktop_entry() {
         let dir = std::env::temp_dir().join(format!("unhold-icon-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let apps_dir = dir.join("applications");
@@ -1295,7 +1306,11 @@ mod tests {
         )
         .unwrap();
 
-        ensure_desktop_icon_in_dir(&dir);
+        let theme = ensure_desktop_icon_in_dir(&dir).unwrap();
+        assert_eq!(std::path::Path::new(&theme), dir.join("icons"));
+        let png = dir.join("icons/hicolor/64x64/apps/unhold.png");
+        let pixels = resvg::tiny_skia::Pixmap::load_png(&png).unwrap();
+        assert_eq!(pixels, render_app_icon(64));
 
         assert_eq!(
             std::fs::read(
@@ -1319,6 +1334,9 @@ mod tests {
         ensure_desktop_icon_in_dir(&dir);
         let updated_again = std::fs::read_to_string(&desktop_path).unwrap();
         assert_eq!(updated_again.matches("StartupWMClass=").count(), 1);
+
+        // 路径被占用时不应向宿主声明不可用的主题名。
+        assert!(ensure_desktop_icon_in_dir(&desktop_path).is_none());
 
         let autostart = format_autostart_desktop(std::path::Path::new("/opt/unhold/run.sh"));
         assert!(autostart.contains("Icon=unhold\n"));
