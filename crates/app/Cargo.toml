@@ -45,8 +45,8 @@ ksni.workspace = true
 libc.workspace = true
 zbus.workspace = true
 resvg = { version = "0.49", default-features = false }
-# 纯 Rust X11 协议客户端（零外部 C 库链接），用于 UOS/旧版 X11 桌面或 pkexec 提权下 SNI 不可用时的 XEmbed 托盘兜底
-x11rb = { version = "0.13", default-features = false }
+# 纯 Rust X11 协议客户端（零外部 C 库链接），用于 UOS/旧版 X11 桌面或 pkexec 提权下 SNI 不可用时的 XEmbed 托盘兜底与弹出菜单外部点击监听
+x11rb = { version = "0.13", default-features = false, features = ["xinput"] }
 # 启用 fontique 的 fontconfig-dlopen 特性，在 Linux 下动态加载 libfontconfig，实现跨架构交叉编译零外部 C 库链接依赖
 fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
 

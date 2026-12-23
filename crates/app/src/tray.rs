@@ -7,7 +7,7 @@ mod popup;
 #[cfg(target_os = "linux")]
 mod ukui;
 #[cfg(target_os = "linux")]
-pub(crate) use popup::creating_tray_menu;
+pub(crate) use popup::{creating_tray_menu, hide as hide_menu};
 
 #[cfg(any(target_os = "linux", test))]
 type Callback = Arc<dyn Fn(TrayCommand) + Send + Sync>;

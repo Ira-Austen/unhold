@@ -180,6 +180,9 @@ impl LinuxBackend {
                 apply_linux_x11_taskbar_hints(xid, true);
             }
         }
+        // 在映射新窗口前先接管单实例并等待旧实例隐藏退出，避免 KWin/deepin-kwin
+        // 同时看到两个同名主窗口而在标题后附加 "<2>"。
+        guard.activate()?;
         if show_on_start {
             ui.show()?;
             if self.wayland.get() {
@@ -187,7 +190,6 @@ impl LinuxBackend {
             }
             sync_native_window_theme(ui, ThemeMode::from_ui_index(ui.get_theme_mode()), None);
         }
-        guard.activate()?;
         Ok(guard)
     }
 }
@@ -201,7 +203,9 @@ fn configure_linux_window_attributes(
     if tray::creating_tray_menu() {
         return attrs
             .with_transparent(false)
-            .with_x11_window_type(vec![WindowType::PopupMenu]);
+            .with_override_redirect(true)
+            .with_x11_window_type(vec![WindowType::PopupMenu])
+            .with_name("unhold-menu", "unhold");
     }
     attrs
         .with_transparent(false)
@@ -210,7 +214,7 @@ fn configure_linux_window_attributes(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_x11_window_id(win: &slint::winit_030::winit::window::Window) -> Option<u32> {
+pub(crate) fn linux_x11_window_id(win: &slint::winit_030::winit::window::Window) -> Option<u32> {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let handle = win.window_handle().ok()?;
@@ -499,6 +503,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ctrl_tray.set_window_visible(true);
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
+                    #[cfg(target_os = "linux")]
+                    tray::hide_menu();
                     if let Some(ui) = w.upgrade() {
                         let _ = ui.show();
                         let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
@@ -517,6 +523,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ctrl_tray.set_window_visible(true);
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
+                    #[cfg(target_os = "linux")]
+                    tray::hide_menu();
                     if let Some(ui) = w.upgrade() {
                         ui.set_active_tab(1);
                         let _ = ui.show();
@@ -531,6 +539,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let w = weak.clone();
                 let controller = ctrl_tray.clone();
                 let _ = slint::invoke_from_event_loop(move || {
+                    #[cfg(target_os = "linux")]
+                    tray::hide_menu();
                     if let Some(ui) = w.upgrade() {
                         ui.set_active_tab(1);
                         controller.scan_file_path(path);
@@ -544,6 +554,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             TrayCommand::CancelEject(dev_id) => ctrl_tray.cancel_device_task(dev_id),
             TrayCommand::Quit => {
                 ctrl_tray.set_window_visible(false);
+                #[cfg(target_os = "linux")]
+                let _ = slint::invoke_from_event_loop(tray::hide_menu);
                 let _ = slint::quit_event_loop();
             }
         });
@@ -738,9 +750,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     let instance_guard = _instance_guard;
     #[cfg(target_os = "linux")]
+    let (ipc_quit_done_tx, ipc_quit_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    #[cfg(target_os = "linux")]
     {
         let weak = app.as_weak();
         let weak_scan = app.as_weak();
+        let weak_quit = app.as_weak();
         let ctrl_wake = Arc::clone(&ctrl);
         let ctrl_scan = Arc::clone(&ctrl);
         single_instance::start_linux_ipc_listener(
@@ -749,6 +764,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ctrl_wake.set_window_visible(true);
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
+                    tray::hide_menu();
                     if let Some(ui) = w.upgrade() {
                         let _ = ui.show();
                         let mode = ThemeMode::from_ui_index(ui.get_theme_mode());
@@ -762,6 +778,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let w = weak_scan.clone();
                 let controller = ctrl_scan.clone();
                 let _ = slint::invoke_from_event_loop(move || {
+                    tray::hide_menu();
                     if let Some(ui) = w.upgrade() {
                         ui.set_active_tab(1);
                         controller.scan_file_path(path);
@@ -772,7 +789,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             },
             move || {
-                let _ = slint::quit_event_loop();
+                // 先隐藏旧主窗口并退出事件循环，再等待主线程销毁窗口对象后放行新实例映射窗口，
+                // 避免提权重启时 KWin/deepin-kwin 同时看到两个同名窗口而附加 "<2>"。
+                let w = weak_quit.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    tray::hide_menu();
+                    if let Some(ui) = w.upgrade() {
+                        let _ = ui.hide();
+                        let _ = ui.window().with_winit_window(|win| {
+                            if linux_x11_window_id(win).is_some() {
+                                let _ = win.inner_position();
+                            }
+                        });
+                    }
+                    let _ = slint::quit_event_loop();
+                });
+                let _ = ipc_quit_done_rx.recv_timeout(std::time::Duration::from_millis(400));
             },
         )?;
     }
@@ -831,8 +863,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     slint::run_event_loop_until_quit()?;
     #[cfg(target_os = "linux")]
-    if let Some(result) = startup_result.take() {
-        result?;
+    {
+        // 先释放主窗口与托盘句柄使 X11 窗口彻底销毁，再放行接管中的提权新实例。
+        drop(app);
+        drop(ipc_quit_done_tx);
+        if let Some(result) = startup_result.take() {
+            result?;
+        }
     }
     Ok(())
 }
@@ -1025,6 +1062,13 @@ mod single_instance {
         }
 
         pub fn activate(&mut self) -> io::Result<()> {
+            self.activate_with_wait(Some(std::time::Duration::from_millis(500)))
+        }
+
+        fn activate_with_wait(
+            &mut self,
+            wait_timeout: Option<std::time::Duration>,
+        ) -> io::Result<()> {
             let Some(path) = self.replace.take() else {
                 return Ok(());
             };
@@ -1047,11 +1091,18 @@ mod single_instance {
             // 同目录原子替换，旧实例退出时按文件标识清理，不能误删新监听。
             std::fs::rename(&self.path, &path)?;
             self.path = path;
-            if let Some(mut stream) = previous
-                && let Err(err) = stream.write_all(b"QUIT\n")
-            {
-                // 新监听已经生效，旧进程提前退出也不能让新实例跟着退出。
-                tracing::warn!("已接管单实例监听，通知旧实例退出失败，{err}");
+            if let Some(mut stream) = previous {
+                if let Err(err) = stream.write_all(b"QUIT\n") {
+                    // 新监听已经生效，旧进程提前退出也不能让新实例跟着退出。
+                    tracing::warn!("已接管单实例监听，通知旧实例退出失败，{err}");
+                } else if let Some(timeout) = wait_timeout {
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let _ = stream.set_read_timeout(Some(timeout));
+                    let mut ack = [0u8; 16];
+                    let _ = std::io::Read::read(&mut stream, &mut ack);
+                    // 留出极短窗口让 KWin/deepin-kwin 处理完旧窗口的 Unmap/Destroy 事件
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
             }
             Ok(())
         }
@@ -1131,6 +1182,8 @@ mod single_instance {
                     let trimmed = buf.trim();
                     if trimmed == "QUIT" {
                         on_quit();
+                        let _ = stream.write_all(b"OK\n");
+                        let _ = stream.flush();
                         break;
                     } else if let Some(rest) = trimmed.strip_prefix("SCAN ") {
                         let target = rest.trim();
@@ -1167,7 +1220,7 @@ mod single_instance {
         );
 
         let mut new = Guard::bind(temporary, Some(path.clone())).unwrap();
-        new.activate().unwrap();
+        new.activate_with_wait(None).unwrap();
         let (mut stream, _) = old.listener.accept().unwrap();
         let mut message = String::new();
         stream.read_to_string(&mut message).unwrap();

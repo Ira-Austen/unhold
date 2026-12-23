@@ -1,4 +1,3 @@
-import { Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { ContextMenuItem } from "lock_table.slint";
 
@@ -19,14 +18,13 @@ export component TrayMenu inherits Window {
     out property <length> menu-width: 300px;
     out property <length> menu-height: min(480px, rows-height + 10px);
     callback choose(int);
-    title: "unhold（松手）";
-    icon: @image-url("../../assets/icon.svg");
+    // 保持空标题，避免与主窗口共享标题导致 KWin/deepin-kwin 触发 "<2>" 去重后缀。
+    title: "";
     no-frame: true;
     always-on-top: true;
     width: root.menu-width;
     height: root.menu-height;
     background: Theme.surface;
-    init => { Theme.dark-mode = Palette.color-scheme == ColorScheme.dark; }
 
     Rectangle {
         border-width: 1px;
