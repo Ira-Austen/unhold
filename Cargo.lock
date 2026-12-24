@@ -4518,7 +4518,7 @@ dependencies = [
 
 [[package]]
 name = "unhold-app"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "fontique",
  "ksni",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "unhold-cli"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "clap",
  "serde",
@@ -4552,7 +4552,7 @@ dependencies = [
 
 [[package]]
 name = "unhold-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "libc",
  "serde",

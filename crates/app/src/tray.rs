@@ -41,6 +41,8 @@ pub struct TrayHandle {
     hwnd_raw: Arc<std::sync::atomic::AtomicIsize>,
     #[cfg(target_os = "linux")]
     ksni_handle: Option<ksni::blocking::Handle<linux_impl::UnholdKsniTray>>,
+    #[cfg(target_os = "linux")]
+    ukui_handle: Option<ukui::UkuiHandle>,
 }
 
 impl TrayHandle {
@@ -59,6 +61,10 @@ impl TrayHandle {
         #[cfg(target_os = "linux")]
         if let Some(ref h) = self.ksni_handle {
             let _ = h.update(|_| {});
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref h) = self.ukui_handle {
+            h.notify_menu_updated();
         }
     }
 
@@ -109,11 +115,13 @@ where
 
     #[cfg(target_os = "linux")]
     {
-        let (ksni_handle, available) = linux_impl::spawn(Arc::clone(&devices), on_command);
+        let (ksni_handle, ukui_handle, available) =
+            linux_impl::spawn(Arc::clone(&devices), on_command);
         TrayHandle {
             devices,
             available,
             ksni_handle,
+            ukui_handle,
         }
     }
 
@@ -484,6 +492,16 @@ fn is_ukui_desktop(value: &str) -> bool {
         .any(|part| part.eq_ignore_ascii_case("ukui"))
 }
 
+/// DBusMenu（`libdbusmenu-qt`）会将单个 `_` 视作 Qt 助记符并吞掉下划线，需转义为 `__`。
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn escape_dbusmenu_label(label: &str) -> String {
+    if label.contains('_') {
+        label.replace('_', "__")
+    } else {
+        label.to_owned()
+    }
+}
+
 /// SVG 渲染结果已预乘透明度，SNI 与 X11 使用非预乘的 ARGB。
 #[cfg(any(target_os = "linux", test))]
 fn render_brand_icon_argb(size: u32) -> Vec<u8> {
@@ -574,11 +592,15 @@ mod linux_impl {
             }
         }
 
-        fn rows(&self) -> Vec<Option<TrayDevice>> {
+        pub(super) fn rows(&self) -> Vec<Option<TrayDevice>> {
             menu_snapshot(
                 &self.devices,
                 !crate::system::is_elevated() && crate::system::supports_admin_relaunch(),
             )
+        }
+
+        pub(super) fn dispatch_command(&self, cmd: TrayCommand) {
+            (self.callback)(cmd);
         }
 
         pub(super) fn show_menu(&self, x: i32, y: i32) {
@@ -640,7 +662,7 @@ mod linux_impl {
                         return ksni::MenuItem::Separator;
                     };
                     ksni::menu::StandardItem {
-                        label,
+                        label: escape_dbusmenu_label(&label),
                         enabled: command.is_some(),
                         activate: Box::new(move |this: &mut Self| {
                             if let Some(cmd) = command.clone() {
@@ -835,14 +857,20 @@ mod linux_impl {
     pub fn spawn<F: Fn(TrayCommand) + Send + Sync + 'static>(
         devices: TrayDevices,
         cb: F,
-    ) -> (Option<ksni::blocking::Handle<UnholdKsniTray>>, bool) {
+    ) -> (
+        Option<ksni::blocking::Handle<UnholdKsniTray>>,
+        Option<ukui::UkuiHandle>,
+        bool,
+    ) {
         let tray = UnholdKsniTray::new(
             devices,
             Arc::new(cb),
             crate::system::ensure_linux_desktop_icon(),
         );
 
-        // UKUI 在无法导入 D-Bus 菜单时会直接调用 ContextMenu，ksni 不处理这个方法。
+        // UKUI（银河麒麟 UKUI 3.0 / 3.1 / 4.x）优先走原生 DBusMenu + ContextMenu 双兼容实现：
+        // 由 ukui-panel 原生渲染并精准锚定右键菜单（彻底规避 Wayland/X11 自绘菜单飘屏），
+        // 同时保留 ContextMenu 兜底供极旧宿主降级使用。
         if [
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_DESKTOP",
@@ -853,20 +881,20 @@ mod linux_impl {
         .any(|value| is_ukui_desktop(&value))
         {
             match ukui::register(tray.clone()) {
-                Ok(()) => return (None, true),
+                Ok(handle) => return (None, Some(handle), true),
                 Err(err) => tracing::warn!("UKUI 托盘注册失败，回退至标准 SNI，{err}"),
             }
         }
 
         // 1. 优先尝试标准 StatusNotifierItem (SNI)
         match tray.clone().spawn() {
-            Ok(handle) => return (Some(handle), true),
+            Ok(handle) => return (Some(handle), None, true),
             Err(ksni::Error::WontShow) => {
                 // 部分 UOS / 麒麟桌面 StatusNotifierWatcher 存在但 IsStatusNotifierHostRegistered 返回 false，
                 // 强制启用 assume_sni_available 注册，避免误判无托盘
                 tracing::info!("SNI Watcher 报告无 Host，尝试 assume_sni_available 重试");
                 if let Ok(handle) = tray.clone().assume_sni_available(true).spawn() {
-                    return (Some(handle), true);
+                    return (Some(handle), None, true);
                 }
             }
             Err(err) => {
@@ -877,11 +905,11 @@ mod linux_impl {
         // 2. 自动兜底：X11 XEmbed (_NET_SYSTEM_TRAY_S0)，兼容旧版 UOS 20 与 pkexec root 会话
         if try_spawn_xembed_tray(tray) {
             tracing::info!("已启用 X11 XEmbed 系统托盘兜底");
-            return (None, true);
+            return (None, None, true);
         }
 
         tracing::warn!("未检测到可用的系统托盘宿主（关闭窗口将直接退出程序）");
-        (None, false)
+        (None, None, false)
     }
 }
 
@@ -922,6 +950,12 @@ mod tests {
             actions(menu_snapshot(&devices, true)),
             [ShowMain, ShowFileUnlock, RelaunchAsAdmin, Quit]
         );
+    }
+
+    #[test]
+    fn dbusmenu_label_escapes_underscores_for_libdbusmenu_qt() {
+        assert_eq!(escape_dbusmenu_label("弹出 USB_DISK_01"), "弹出 USB__DISK__01");
+        assert_eq!(escape_dbusmenu_label("打开主窗口"), "打开主窗口");
     }
 
     #[test]

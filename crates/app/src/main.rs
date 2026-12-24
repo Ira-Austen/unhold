@@ -187,6 +187,11 @@ impl LinuxBackend {
             ui.show()?;
             if self.wayland.get() {
                 ui.window().winit_window().await?;
+            } else if let Ok(win) = ui.window().winit_window().await
+                && let Some(xid) = linux_x11_window_id(&win)
+            {
+                // ui.show() 期间 Slint 会重写单尺寸 _NET_WM_ICON，立即补回多尺寸图标并清除隐藏状态。
+                apply_linux_x11_taskbar_hints(xid, false);
             }
             sync_native_window_theme(ui, ThemeMode::from_ui_index(ui.get_theme_mode()), None);
         }
@@ -198,19 +203,22 @@ impl LinuxBackend {
 fn configure_linux_window_attributes(
     attrs: slint::winit_030::winit::window::WindowAttributes,
 ) -> slint::winit_030::winit::window::WindowAttributes {
+    use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
     use slint::winit_030::winit::platform::x11::{WindowAttributesExtX11, WindowType};
 
     if tray::creating_tray_menu() {
-        return attrs
+        let attrs = attrs
             .with_transparent(false)
             .with_override_redirect(true)
-            .with_x11_window_type(vec![WindowType::PopupMenu])
-            .with_name("unhold-menu", "unhold");
+            .with_x11_window_type(vec![WindowType::PopupMenu]);
+        let attrs = WindowAttributesExtX11::with_name(attrs, "unhold-menu", "unhold");
+        return WindowAttributesExtWayland::with_name(attrs, "unhold-menu", "unhold");
     }
-    attrs
+    let attrs = attrs
         .with_transparent(false)
-        .with_x11_window_type(vec![WindowType::Normal])
-        .with_name("unhold", "unhold")
+        .with_x11_window_type(vec![WindowType::Normal]);
+    let attrs = WindowAttributesExtX11::with_name(attrs, "unhold", "unhold");
+    WindowAttributesExtWayland::with_name(attrs, "unhold", "unhold")
 }
 
 #[cfg(target_os = "linux")]
@@ -274,11 +282,18 @@ fn apply_linux_x11_taskbar_hints(xwindow: u32, set_properties: bool) {
             );
         }
 
-        // 关联 unhold.desktop 与主题图标。
+        // 关联 unhold.desktop 与主题图标（优先写入实际 .desktop 绝对路径，兼容 KWin/UKUI 直接加载）。
         if let Some(utf8) = intern("UTF8_STRING") {
             if let Some(kde_desktop) = intern("_KDE_NET_WM_DESKTOP_FILE") {
-                let _ =
-                    conn.change_property8(PropMode::REPLACE, xwindow, kde_desktop, utf8, b"unhold");
+                let desktop_value =
+                    system::linux_desktop_file_path().unwrap_or_else(|| "unhold".into());
+                let _ = conn.change_property8(
+                    PropMode::REPLACE,
+                    xwindow,
+                    kde_desktop,
+                    utf8,
+                    desktop_value.as_bytes(),
+                );
             }
             if let Some(gtk_app_id) = intern("_GTK_APPLICATION_ID") {
                 let _ =
@@ -287,10 +302,10 @@ fn apply_linux_x11_taskbar_hints(xwindow: u32, set_properties: bool) {
         }
     }
 
-    // Slint 在 show 时可能重新写入单尺寸图标，映射后也要保留各档尺寸。
+    // Slint 在 show 时可能重新写入单尺寸图标，映射后也要保留各档尺寸（含 UKUI 4.x 精确查询的 22x22）。
     if let Some(net_wm_icon) = intern("_NET_WM_ICON") {
         static ICONS: std::sync::LazyLock<Vec<u32>> = std::sync::LazyLock::new(|| {
-            tray::build_net_wm_icon_cardinals(&[16, 24, 32, 48, 64, 128])
+            tray::build_net_wm_icon_cardinals(&[16, 22, 24, 32, 48, 64, 128])
         });
         let _ = conn.change_property32(
             PropMode::REPLACE,
@@ -380,6 +395,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         single_instance::InstanceStatus::AlreadyRunning => return Ok(()),
         single_instance::InstanceStatus::Primary(guard) => guard,
     };
+
+    // 在创建任何图形窗口之前就准备好用户级 PNG/SVG 图标与 unhold.desktop，
+    // 确保 Wayland（kylin-wlcom / ukui-kwin）与 UKUI 任务栏在首次看到窗口时就能立即命中品牌图标。
+    #[cfg(target_os = "linux")]
+    let _ = system::ensure_linux_desktop_icon();
 
     // 默认采用 winit + CPU 软渲染（兼容 Win7 及国产信创无 3D 驱动环境）
     let selector = slint::BackendSelector::new()

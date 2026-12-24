@@ -10,9 +10,11 @@ ICON_DIR="$ICON_ROOT_DIR/hicolor/scalable/apps"
 
 mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
 
+ICON_VALUE="unhold"
 if [[ -f "$APP_DIR/icon.svg" ]]; then
     cp "$APP_DIR/icon.svg" "$ICON_DIR/unhold.svg"
     cp "$APP_DIR/icon.svg" "$ICON_ROOT_DIR/unhold.svg"
+    ICON_VALUE="$ICON_DIR/unhold.svg"
 fi
 
 cat > "$DESKTOP_DIR/unhold.desktop" <<EOF
@@ -22,7 +24,7 @@ Name=unhold (松手)
 GenericName=外置存储安全弹出与文件解锁
 Comment=写流量实时风控 + 分级温和释放 + 硬件安全弹出/断电
 Exec=$APP_DIR/run.sh
-Icon=unhold
+Icon=$ICON_VALUE
 Terminal=false
 Categories=System;Utility;
 StartupWMClass=unhold
