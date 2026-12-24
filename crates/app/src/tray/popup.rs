@@ -256,12 +256,12 @@ fn activate_x11_popup_and_watch(
 
     // 启用 XInput2 XI_RawButtonPress（无 pointer grab，绝不会冻结桌面或吞掉点击）。
     let xi_ok = conn
-        .xi_query_version(2, 0)
+        .xinput_xi_query_version(2, 0)
         .ok()
         .and_then(|c| c.reply().ok())
         .is_some_and(|v| v.major_version >= 2)
         && conn
-            .xi_select_events(
+            .xinput_xi_select_events(
                 root_win,
                 &[xinput::EventMask {
                     deviceid: u16::from(xinput::Device::ALL_MASTER),
