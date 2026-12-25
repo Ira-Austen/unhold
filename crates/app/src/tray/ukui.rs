@@ -566,20 +566,98 @@ mod dbus_ifaces {
 
 use dbus_ifaces::{UkuiDbusMenu, UkuiItem};
 
+fn connect_session_bus(
+    name: &str,
+    tray: UnholdKsniTray,
+    menu_state: Arc<Mutex<MenuState>>,
+) -> Result<blocking::Connection, Box<dyn std::error::Error>> {
+    // 提权（pkexec / sudo -> root）运行时，用户态 dbus-daemon 拒绝 EUID=0 的 EXTERNAL 认证；
+    // 若直接调用 libc::seteuid 会经 glibc SIGSETXID 改变全进程所有线程凭据。
+    // 因此在独立的一次性拨号线程中通过 Linux SYS_setresuid 仅将该线程 EUID 切为桌面会话用户，
+    // 直接 connect 会话总线 Unix 套接字并完成 SASL EXTERNAL 握手与名称注册（禁用内部自动线程），
+    // 返回 root 线程后再启动执行器驱动线程，保证所有常驻线程均保持 root 权限。
+    if crate::system::is_elevated()
+        && let Some(session_uid) = crate::system::linux_session_uid()
+    {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixStream};
+
+        let owned_name = name.to_owned();
+        let dial_result = std::thread::Builder::new()
+            .name("unhold-dbus-dial".into())
+            .spawn(move || -> Result<zbus::Connection, String> {
+                // SAFETY: Linux SYS_setresuid 仅修改当前调用线程的凭据，不影响同进程其他线程。
+                let keep = libc::uid_t::MAX as libc::c_long;
+                let rc = unsafe {
+                    libc::syscall(libc::SYS_setresuid, keep, session_uid as libc::c_long, keep)
+                };
+                if rc != 0 {
+                    return Err(format!(
+                        "切换 D-Bus 拨号线程 EUID 至 {session_uid} 失败: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+
+                let address = zbus::Address::session().map_err(|e| e.to_string())?;
+                let sock_addr = match address.transport() {
+                    zbus::address::Transport::Unix(unix) => match unix.path() {
+                        zbus::address::transport::UnixSocket::File(path) => {
+                            SocketAddr::from_pathname(path).map_err(|e| e.to_string())?
+                        }
+                        zbus::address::transport::UnixSocket::Abstract(name) => {
+                            SocketAddr::from_abstract_name(name.as_encoded_bytes())
+                                .map_err(|e| e.to_string())?
+                        }
+                        other => return Err(format!("不支持的会话总线 Unix 地址: {other}")),
+                    },
+                    other => return Err(format!("不支持的会话总线传输类型: {other}")),
+                };
+
+                let stream = UnixStream::connect_addr(&sock_addr).map_err(|e| e.to_string())?;
+                stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+
+                zbus::block_on(async {
+                    zbus::connection::Builder::async_io_unix_stream(stream)
+                        .user_id(session_uid)
+                        .internal_executor(false)
+                        .name(owned_name.as_str())?
+                        .serve_at(SNI_PATH, UkuiItem(tray))?
+                        .serve_at(MENU_PATH, UkuiDbusMenu { state: menu_state })?
+                        .build()
+                        .await
+                })
+                .map_err(|e| e.to_string())
+            })?
+            .join()
+            .map_err(|_| "D-Bus 拨号线程异常中止")?;
+
+        let conn = dial_result?;
+        let executor = conn.executor().clone();
+        std::thread::Builder::new()
+            .name("unhold-tray-ukui-exec".into())
+            .spawn(move || {
+                zbus::block_on(async move {
+                    while !executor.is_empty() {
+                        executor.tick().await;
+                    }
+                });
+            })?;
+        return Ok(blocking::Connection::from(conn));
+    }
+
+    let connection = blocking::connection::Builder::session()?
+        .name(name)?
+        .serve_at(SNI_PATH, UkuiItem(tray))?
+        .serve_at(MENU_PATH, UkuiDbusMenu { state: menu_state })?
+        .build()?;
+    Ok(connection)
+}
+
 pub(super) fn register(tray: UnholdKsniTray) -> Result<UkuiHandle, Box<dyn std::error::Error>> {
     // ksni 从 1 开始计数，避免注册失败后回退时争用同一个名称。
     let name = format!("org.kde.StatusNotifierItem-{}-0", std::process::id());
     let menu_state = Arc::new(Mutex::new(MenuState::new(tray.clone())));
-    let connection = blocking::connection::Builder::session()?
-        .name(name.as_str())?
-        .serve_at(SNI_PATH, UkuiItem(tray))?
-        .serve_at(
-            MENU_PATH,
-            UkuiDbusMenu {
-                state: Arc::clone(&menu_state),
-            },
-        )?
-        .build()?;
+    let connection = connect_session_bus(&name, tray, Arc::clone(&menu_state))?;
     let watcher = blocking::Proxy::new(
         &connection,
         "org.kde.StatusNotifierWatcher",

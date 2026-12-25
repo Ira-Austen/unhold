@@ -125,15 +125,34 @@ pub fn is_elevated() -> bool {
 }
 
 /// 返回托盘宿主可用的图标目录，并自动准备好用户级图标与 `unhold.desktop`。
-/// 提权或写入失败时由托盘直接提供位图。
+/// 提权运行时优先复用原普通用户透传的图标目录；不可用时由托盘直接提供透明位图。
 #[cfg(target_os = "linux")]
 pub fn ensure_linux_desktop_icon() -> Option<String> {
     if is_elevated() {
-        return None;
+        return std::env::var("UNHOLD_ICON_THEME_PATH")
+            .ok()
+            .filter(|path| !path.is_empty() && std::path::Path::new(path).is_dir());
     }
     let data_dir = linux_xdg_data_home()?;
     let launcher = std::env::current_exe().ok();
     ensure_desktop_icon_in_dir(&data_dir, launcher.as_deref())
+}
+
+/// 提权（pkexec / sudo）运行时定位原桌面会话的普通用户 UID，供连接用户态 D-Bus 会话总线使用。
+#[cfg(target_os = "linux")]
+pub fn linux_session_uid() -> Option<u32> {
+    for key in ["UNHOLD_SESSION_UID", "PKEXEC_UID", "SUDO_UID"] {
+        if let Ok(val) = std::env::var(key)
+            && let Ok(uid) = val.trim().parse::<u32>()
+            && uid > 0
+        {
+            return Some(uid);
+        }
+    }
+    use std::os::unix::fs::MetadataExt;
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let uid = std::fs::metadata(runtime_dir).ok()?.uid();
+    (uid > 0).then_some(uid)
 }
 
 /// 返回可用于 `_KDE_NET_WM_DESKTOP_FILE` 的 `.desktop` 绝对路径（提权后优先使用透传的用户路径）。
@@ -1079,9 +1098,10 @@ mod linux_impl {
         let exe = std::env::current_exe()
             .map_err(|e| super::RelaunchError::Failed(format!("无法获取当前程序路径: {e}")))?;
 
-        // 提权前以原普通用户身份确保图标与 unhold.desktop 已就绪，并将桌面文件路径透传给提权子进程
-        let _ = super::ensure_linux_desktop_icon();
+        // 提权前以原普通用户身份确保图标与 unhold.desktop 已就绪，并将路径与会话 UID 透传给提权子进程
+        let user_icon_theme_path = super::ensure_linux_desktop_icon();
         let user_desktop_file = super::linux_desktop_file_path();
+        let session_uid = unsafe { libc::geteuid() };
 
         let mut env_pairs: Vec<String> = vec!["SLINT_BACKEND=winit-software".into()];
         for key in [
@@ -1103,8 +1123,14 @@ mod linux_impl {
                 }
             }
         }
+        if let Some(icon_dir) = user_icon_theme_path {
+            env_pairs.push(format!("UNHOLD_ICON_THEME_PATH={icon_dir}"));
+        }
         if let Some(desktop) = user_desktop_file {
             env_pairs.push(format!("UNHOLD_DESKTOP_FILE={desktop}"));
+        }
+        if session_uid > 0 {
+            env_pairs.push(format!("UNHOLD_SESSION_UID={session_uid}"));
         }
 
         // 部分 UOS / 麒麟会话未显式导出 XAUTHORITY，兜底传入当前用户的 ~/.Xauthority

@@ -555,14 +555,15 @@ mod linux_impl {
     }
 
     fn brand_x11_bgrx(size: u32) -> Vec<u8> {
-        // 将预乘的颜色叠加到深灰蓝底色上，兼容不支持 alpha 的 XEmbed 容器。
+        // 将预乘的颜色叠加到与品牌图标同色系的深蓝底色上，兼容不支持 alpha 的 XEmbed 容器；
+        // 同时避开 UKUI getBlackThemeIcon 的深灰反白阈值 (31±20, 32±20, 34±20)，防止外圈变白边。
         let image = crate::system::render_app_icon(size);
         let mut out = Vec::with_capacity(image.data().len());
         for p in image.pixels() {
             let blend = |color: u8, bg: u16| color + (bg * u16::from(255 - p.alpha()) / 255) as u8;
             out.extend_from_slice(&[
-                blend(p.blue(), 0x2b),
-                blend(p.green(), 0x24),
+                blend(p.blue(), 0x8a),
+                blend(p.green(), 0x3a),
                 blend(p.red(), 0x1e),
                 0xff,
             ]);
@@ -870,16 +871,16 @@ mod linux_impl {
 
         // UKUI（银河麒麟 UKUI 3.0 / 3.1 / 4.x）优先走原生 DBusMenu + ContextMenu 双兼容实现：
         // 由 ukui-panel 原生渲染并精准锚定右键菜单（彻底规避 Wayland/X11 自绘菜单飘屏），
-        // 同时保留 ContextMenu 兜底供极旧宿主降级使用。
-        if [
+        // 提权（root）下也会以原桌面用户 UID 拨号连接用户态 D-Bus，避免退化到 XEmbed。
+        let is_ukui = [
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_DESKTOP",
             "DESKTOP_SESSION",
         ]
         .iter()
         .filter_map(|key| std::env::var(key).ok())
-        .any(|value| is_ukui_desktop(&value))
-        {
+        .any(|value| is_ukui_desktop(&value));
+        if is_ukui {
             match ukui::register(tray.clone()) {
                 Ok(handle) => return (None, Some(handle), true),
                 Err(err) => tracing::warn!("UKUI 托盘注册失败，回退至标准 SNI，{err}"),
@@ -898,7 +899,16 @@ mod linux_impl {
                 }
             }
             Err(err) => {
-                tracing::warn!("Linux SNI 托盘注册失败 ({err})，尝试 X11 XEmbed 托盘兜底");
+                tracing::warn!("Linux SNI 托盘注册失败 ({err})");
+            }
+        }
+
+        // 1.5 非 UKUI 桌面（如 UOS）提权运行时 ksni 会因 EUID=0 无法认证会话总线，
+        // 优先尝试以原会话用户 UID 拨号的标准 SNI + DBusMenu 服务，避免退化为 XEmbed。
+        if !is_ukui && crate::system::is_elevated() {
+            match ukui::register(tray.clone()) {
+                Ok(handle) => return (None, Some(handle), true),
+                Err(err) => tracing::warn!("提权会话总线 SNI 注册失败，尝试 XEmbed 兜底，{err}"),
             }
         }
 

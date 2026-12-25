@@ -344,7 +344,85 @@ fn apply_linux_x11_taskbar_hints(xwindow: u32, set_properties: bool) {
     let _ = conn.flush();
 }
 
+fn portable_error_log_dir(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let exe_dir = exe.parent()?;
+    if let Some(app_dir) = exe_dir.parent()
+        && exe_dir.file_name().is_some_and(|name| name == "bin")
+        && app_dir.join("run.sh").is_file()
+    {
+        return Some(app_dir.to_path_buf());
+    }
+    Some(exe_dir.to_path_buf())
+}
+
+fn error_log_candidate_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    // 1. 优先落在便携包根目录（Linux `<app>/bin/unhold` 落在 `<app>/unhold-last-error.log`，其余落在主程序同目录）
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = portable_error_log_dir(&exe)
+    {
+        paths.push(dir.join("unhold-last-error.log"));
+    }
+    // 2. 若安装目录只读，自动回落至用户运行目录 / 临时目录
+    #[cfg(target_os = "linux")]
+    let fallback_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(target_os = "linux"))]
+    let fallback_dir = std::env::temp_dir();
+    paths.push(fallback_dir.join("unhold-last-error.log"));
+    paths
+}
+
+fn record_fatal_error(kind: &str, detail: &str) {
+    let line = format!(
+        "[unhold {kind} pid={} elevated={}] {detail}\n",
+        std::process::id(),
+        system::is_elevated()
+    );
+    eprint!("{line}");
+    for log_path in error_log_candidate_paths() {
+        if std::fs::write(&log_path, &line).is_ok() {
+            #[cfg(target_os = "linux")]
+            if system::is_elevated() {
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt;
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+                if let Some(parent) = log_path.parent()
+                    && let Ok(meta) = std::fs::metadata(parent)
+                    && meta.uid() > 0
+                    && let Ok(c_path) = CString::new(log_path.as_os_str().as_bytes())
+                {
+                    unsafe {
+                        let _ = libc::chown(c_path.as_ptr(), meta.uid(), meta.gid());
+                    }
+                }
+                let _ =
+                    std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644));
+            }
+            return;
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            record_fatal_error("panic", &info.to_string());
+            prev_hook(info);
+        }));
+    }
+
+    let result = run_app();
+    if let Err(ref err) = result {
+        record_fatal_error("error", &err.to_string());
+    }
+    result
+}
+
+fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1069,9 +1147,55 @@ mod single_instance {
     }
 
     #[cfg(target_os = "linux")]
+    fn fix_elevated_socket_permissions(path: &Path) {
+        if !crate::system::is_elevated() {
+            return;
+        }
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let target_owner = path
+            .parent()
+            .and_then(|dir| std::fs::metadata(dir).ok())
+            .filter(|meta| meta.uid() > 0)
+            .map(|meta| (meta.uid(), meta.gid()))
+            .or_else(|| crate::system::linux_session_uid().map(|uid| (uid, uid)));
+
+        if let Some((uid, gid)) = target_owner
+            && let Ok(c_path) = CString::new(path.as_os_str().as_bytes())
+        {
+            // 将 root 提权实例创建的监听套接字归属交给原桌面用户并设为 0600：
+            // root 仍可通过 CAP_DAC_OVERRIDE 访问，普通用户可正常唤醒提权实例，
+            // 且进程意外退出后 connect 会正常返回 ConnectionRefused 而不会永久 PermissionDenied 锁死。
+            unsafe {
+                let _ = libc::chown(c_path.as_ptr(), uid, gid);
+            }
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn unix_socket_inode_in_proc_table(table: &str, inode: u64) -> bool {
+        table
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().nth(6)?.parse::<u64>().ok())
+            .any(|entry| entry == inode)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_unix_socket_inode_stale(inode: u64) -> bool {
+        std::fs::read_to_string("/proc/net/unix")
+            .map(|table| !unix_socket_inode_in_proc_table(&table, inode))
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
     impl Guard {
         fn bind(path: PathBuf, replace: Option<PathBuf>) -> io::Result<Self> {
             let listener = UnixListener::bind(&path)?;
+            fix_elevated_socket_permissions(&path);
             let identity = socket_identity(&path)?;
             Ok(Self {
                 path,
@@ -1167,12 +1291,30 @@ mod single_instance {
                 } else {
                     stream.write_all(b"SHOW\n")?;
                 }
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(800)));
+                let mut ack = [0u8; 16];
+                let _ = std::io::Read::read(&mut stream, &mut ack);
                 return Ok(InstanceStatus::AlreadyRunning);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                 socket_identity(&path)?;
                 std::fs::remove_file(&path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // 旧版提权实例若异常退出，会残留 root:root 0755 的 unhold.sock，
+                // 普通用户 connect 会收到 PermissionDenied 而非 ConnectionRefused；
+                // 通过 /proc/net/unix 核实已无监听进程后自动清理，彻底避免“再也打不开”。
+                let (_, inode) = socket_identity(&path)?;
+                if is_unix_socket_inode_stale(inode) {
+                    std::fs::remove_file(&path)?;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "已有以管理员身份运行的 unhold 实例，且当前用户无权连接其监听套接字",
+                    ));
+                }
             }
             Err(e) => return Err(e),
         }
@@ -1212,8 +1354,12 @@ mod single_instance {
                         } else {
                             on_wake();
                         }
+                        let _ = stream.write_all(b"OK\n");
+                        let _ = stream.flush();
                     } else {
                         on_wake();
+                        let _ = stream.write_all(b"OK\n");
+                        let _ = stream.flush();
                     }
                 }
             })?;
@@ -1278,6 +1424,42 @@ mod tests {
             std::env::current_dir().unwrap().join("未创建 文件.txt")
         );
         assert_eq!(absolute_scan_path(&full).unwrap(), full);
+    }
+
+    #[test]
+    fn portable_error_log_dir_prefers_package_root_when_run_sh_exists() {
+        let root = std::env::temp_dir().join(format!("unhold-logdir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("unhold");
+
+        // 未包含 run.sh 时落在可执行文件所在目录
+        assert_eq!(portable_error_log_dir(&exe).as_deref(), Some(bin_dir.as_path()));
+
+        // Linux 便携包结构 `<app>/bin/unhold` + `<app>/run.sh` 时落在便携包根目录 `<app>`
+        std::fs::write(root.join("run.sh"), "#!/usr/bin/env bash\n").unwrap();
+        assert_eq!(portable_error_log_dir(&exe).as_deref(), Some(root.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proc_net_unix_detects_live_vs_stale_socket_inodes() {
+        let sample = "\
+Num       RefCount Protocol Flags    Type St Inode Path\n\
+ffff888100001000: 00000002 00000000 00010000 0001 01 412345 /run/user/1000/unhold.sock\n\
+ffff888100002000: 00000003 00000000 00000000 0001 03 987654\n";
+        assert!(single_instance::unix_socket_inode_in_proc_table(
+            sample, 412345
+        ));
+        assert!(single_instance::unix_socket_inode_in_proc_table(
+            sample, 987654
+        ));
+        assert!(!single_instance::unix_socket_inode_in_proc_table(
+            sample, 999999
+        ));
+        assert!(!single_instance::unix_socket_inode_in_proc_table("", 412345));
     }
 
     #[test]
